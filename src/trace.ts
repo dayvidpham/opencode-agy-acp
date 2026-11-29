@@ -67,8 +67,42 @@ export interface AgyRunControlRequest {
   readonly requestedAt: number;
 }
 
-const MAX_RUNS_PER_SESSION = 30;
+const MAX_RUNS_PER_SESSION = 100;
 let tmpSeq = 0;
+
+export function trimSessionTraces(
+  runs: readonly AgyTraceRun[],
+  maxRuns: number = MAX_RUNS_PER_SESSION,
+): AgyTraceRun[] {
+  if (runs.length <= maxRuns) return [...runs];
+  const active: AgyTraceRun[] = [];
+  const settled: AgyTraceRun[] = [];
+  for (const run of runs) {
+    if (run.status === "running" || run.status === "streaming") {
+      active.push(run);
+    } else {
+      settled.push(run);
+    }
+  }
+  if (active.length >= maxRuns) {
+    return active.slice(-maxRuns);
+  }
+  const keepSettledCount = maxRuns - active.length;
+  settled.sort((a, b) => {
+    const aTime = a.completedAt ?? a.updatedAt ?? a.startedAt;
+    const bTime = b.completedAt ?? b.updatedAt ?? b.startedAt;
+    return aTime - bTime;
+  });
+  const keptSettledIds = new Set(
+    settled.slice(-keepSettledCount).map((r) => r.id),
+  );
+  return runs.filter(
+    (r) =>
+      r.status === "running" ||
+      r.status === "streaming" ||
+      keptSettledIds.has(r.id),
+  );
+}
 
 export function defaultTraceDir(): string {
   return path.join(tmpdir(), "opencode-agy-acp-traces");
@@ -101,7 +135,7 @@ export function writeSessionTraces(
   try {
     mkdirSync(dir, { recursive: true });
     const file = traceFilePath(sessionID, dir);
-    const trimmed = runs.slice(-MAX_RUNS_PER_SESSION);
+    const trimmed = trimSessionTraces(runs, MAX_RUNS_PER_SESSION);
     const tmp = `${file}.${process.pid}.${++tmpSeq}.tmp`;
     writeFileSync(tmp, JSON.stringify({ version: 1, runs: trimmed }), "utf8");
     renameSync(tmp, file);
@@ -265,5 +299,150 @@ export function collapseConsecutiveSteps(
       out.push({ step, icon, text, isError, count: 1 });
     }
   }
+  return out;
+}
+
+export type AgyTraceGroupKey = "running" | "interrupted" | "completed";
+
+export interface AgySortableRun {
+  readonly id: string;
+  readonly status: AgyTraceStatus;
+  readonly startedAt?: number;
+  readonly completedAt?: number;
+  readonly updatedAt?: number;
+}
+
+export interface AgyTraceGroup<T extends AgySortableRun> {
+  readonly key: AgyTraceGroupKey;
+  readonly label: string;
+  readonly runs: T[];
+}
+
+export function traceGroupKey(status: AgyTraceStatus): AgyTraceGroupKey {
+  if (status === "running" || status === "streaming") return "running";
+  if (status === "cancelled" || status === "error") return "interrupted";
+  return "completed";
+}
+
+export function groupAndSortRuns<T extends AgySortableRun>(
+  runs: readonly T[],
+): AgyTraceGroup<T>[] {
+  const indexed = runs.map((run, seq) => ({ run, seq }));
+
+  const running: Array<{ run: T; seq: number }> = [];
+  const interrupted: Array<{ run: T; seq: number }> = [];
+  const completed: Array<{ run: T; seq: number }> = [];
+
+  for (const item of indexed) {
+    const key = traceGroupKey(item.run.status);
+    if (key === "running") running.push(item);
+    else if (key === "interrupted") interrupted.push(item);
+    else completed.push(item);
+  }
+
+  // Running: most recently started at top (stable while streaming; fallback seq desc).
+  running.sort((a, b) => {
+    const aStart = a.run.startedAt ?? 0;
+    const bStart = b.run.startedAt ?? 0;
+    if (bStart !== aStart) return bStart - aStart;
+    return b.seq - a.seq;
+  });
+
+  // Settled (interrupted & completed): most recently completed at top.
+  const compareSettled = (
+    a: { run: T; seq: number },
+    b: { run: T; seq: number },
+  ): number => {
+    const aEnd = a.run.completedAt ?? a.run.updatedAt ?? a.run.startedAt ?? 0;
+    const bEnd = b.run.completedAt ?? b.run.updatedAt ?? b.run.startedAt ?? 0;
+    if (bEnd !== aEnd) return bEnd - aEnd;
+    const aStart = a.run.startedAt ?? 0;
+    const bStart = b.run.startedAt ?? 0;
+    if (bStart !== aStart) return bStart - aStart;
+    return b.seq - a.seq;
+  };
+
+  interrupted.sort(compareSettled);
+  completed.sort(compareSettled);
+
+  const groups: AgyTraceGroup<T>[] = [
+    { key: "running", label: "Running", runs: running.map((x) => x.run) },
+    {
+      key: "interrupted",
+      label: "Recently interrupted",
+      runs: interrupted.map((x) => x.run),
+    },
+    {
+      key: "completed",
+      label: "Recently completed",
+      runs: completed.map((x) => x.run),
+    },
+  ];
+
+  return groups.filter((g) => g.runs.length > 0);
+}
+
+export interface AgyMergeableRun extends AgySortableRun {
+  readonly prompt: string;
+}
+
+export function mergeTraceAndMessageRuns<T extends AgyMergeableRun>(
+  traceRuns: readonly AgyTraceRun[],
+  messageRuns: readonly T[],
+  options: {
+    readonly sessionIdle?: boolean;
+    readonly now?: number;
+    readonly staleZombieMs?: number;
+    readonly fromTraceRun: (
+      run: AgyTraceRun,
+      effectiveStatus: AgyTraceStatus,
+    ) => T;
+  },
+): T[] {
+  const sessionIdle = options.sessionIdle ?? false;
+  const now = options.now ?? Date.now();
+  const staleZombieMs = options.staleZombieMs ?? 15_000;
+
+  const traceById = new Map<string, T>();
+  const tracePrompts = new Set<string>();
+
+  for (const run of traceRuns) {
+    const isRunning = run.status === "running" || run.status === "streaming";
+    const effectiveStatus: AgyTraceStatus =
+      sessionIdle && isRunning && now - run.updatedAt > staleZombieMs
+        ? "error"
+        : run.status;
+    traceById.set(run.id, options.fromTraceRun(run, effectiveStatus));
+    if (run.prompt) tracePrompts.add(run.prompt);
+  }
+
+  const out: T[] = [];
+  const emittedIds = new Set<string>();
+
+  for (const msgRun of messageRuns) {
+    if (emittedIds.has(msgRun.id)) continue;
+    const traced = traceById.get(msgRun.id);
+    if (traced) {
+      out.push(traced);
+      emittedIds.add(msgRun.id);
+      continue;
+    }
+    if (
+      msgRun.id.includes(":agy:") &&
+      msgRun.prompt &&
+      tracePrompts.has(msgRun.prompt)
+    ) {
+      continue;
+    }
+    out.push(msgRun);
+    emittedIds.add(msgRun.id);
+  }
+
+  for (const [id, traced] of traceById.entries()) {
+    if (emittedIds.has(id)) continue;
+    out.push(traced);
+    emittedIds.add(id);
+  }
+
   return out;
 }

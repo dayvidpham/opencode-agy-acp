@@ -26,8 +26,12 @@ import {
 import type { OpenCodePermissionAssertInput } from "../src/permissions.ts";
 import {
   collapseConsecutiveSteps,
+  groupAndSortRuns,
+  mergeTraceAndMessageRuns,
   readSessionTraces,
   requestRunControl,
+  trimSessionTraces,
+  type AgyTraceRun,
 } from "../src/trace.ts";
 
 interface MockAcpController {
@@ -1775,6 +1779,105 @@ describe("errors and markdown helpers", () => {
       "› Run manage_task",
       "› pnpm build",
       "✓ Run manage_task",
+    ]);
+  });
+
+  test("groups runs into Running, Recently interrupted, and Recently completed sorted by completedAt desc", () => {
+    const groups = groupAndSortRuns([
+      // Started early in bg (t=100), still running
+      { id: "run-bg-old", status: "running" as const, startedAt: 100, updatedAt: 950 },
+      // Started later (t=200), completed early (t=300)
+      { id: "done-early", status: "completed" as const, startedAt: 200, completedAt: 300 },
+      // Started early (t=150), completed late (t=850) — must rank ABOVE done-early!
+      { id: "done-late", status: "completed" as const, startedAt: 150, completedAt: 850 },
+      // Interrupted runs (cancelled + error), ordered by completedAt desc
+      { id: "err-older", status: "error" as const, startedAt: 250, completedAt: 400 },
+      { id: "cancel-newer", status: "cancelled" as const, startedAt: 180, completedAt: 700 },
+      // Newer active streaming run (t=600) — must rank at top of Running
+      { id: "run-fg-new", status: "streaming" as const, startedAt: 600, updatedAt: 610 },
+    ]);
+
+    expect(groups.map((g) => ({ key: g.key, label: g.label, ids: g.runs.map((r) => r.id) }))).toEqual([
+      {
+        key: "running",
+        label: "Running",
+        ids: ["run-fg-new", "run-bg-old"],
+      },
+      {
+        key: "interrupted",
+        label: "Recently interrupted",
+        ids: ["cancel-newer", "err-older"],
+      },
+      {
+        key: "completed",
+        label: "Recently completed",
+        ids: ["done-late", "done-early"],
+      },
+    ]);
+  });
+
+  test("preserves chronological order when older message runs are evicted from trace store and retains active runs on trim", () => {
+    const makeTrace = (
+      id: string,
+      status: AgyTraceRun["status"],
+      startedAt: number,
+      completedAt?: number,
+    ): AgyTraceRun => ({
+      id,
+      status,
+      prompt: `prompt-${id}`,
+      startedAt,
+      completedAt,
+      updatedAt: completedAt ?? startedAt + 5,
+      toolCallCount: 1,
+      toolCalls: [],
+      plan: [],
+      charsReceived: 0,
+    });
+
+    // Long-lived active background run started first, followed by 5 settled runs;
+    // trimming to maxRuns=3 must keep the active run + 2 most recently completed runs.
+    const trimmed = trimSessionTraces(
+      [
+        makeTrace("bg-active", "running", 100),
+        makeTrace("s1", "completed", 200, 250),
+        makeTrace("s2", "completed", 300, 900),
+        makeTrace("s3", "completed", 400, 450),
+        makeTrace("s4", "completed", 500, 800),
+      ],
+      3,
+    );
+    expect(trimmed.map((r) => r.id)).toEqual(["bg-active", "s2", "s4"]);
+
+    // Simulate evicted ancient message-only runs (no timestamps) + newer trace runs:
+    // ancient runs must appear at the bottom of Recently completed, never above active or newer runs.
+    const merged = mergeTraceAndMessageRuns(
+      trimmed,
+      [
+        { id: "ancient-1", status: "completed" as const, prompt: "old 1" },
+        { id: "ancient-2", status: "completed" as const, prompt: "old 2" },
+        { id: "bg-active", status: "completed" as const, prompt: "prompt-bg-active", startedAt: 100 },
+        { id: "s2", status: "completed" as const, prompt: "prompt-s2", startedAt: 300, completedAt: 900 },
+        { id: "s4", status: "completed" as const, prompt: "prompt-s4", startedAt: 500, completedAt: 800 },
+      ],
+      {
+        sessionIdle: false,
+        now: 1_000,
+        fromTraceRun: (run, effectiveStatus) => ({
+          id: run.id,
+          status: effectiveStatus,
+          prompt: run.prompt,
+          startedAt: run.startedAt,
+          completedAt: run.completedAt,
+          updatedAt: run.updatedAt,
+        }),
+      },
+    );
+
+    const grouped = groupAndSortRuns(merged);
+    expect(grouped.map((g) => ({ key: g.key, ids: g.runs.map((r) => r.id) }))).toEqual([
+      { key: "running", ids: ["bg-active"] },
+      { key: "completed", ids: ["s2", "s4", "ancient-2", "ancient-1"] },
     ]);
   });
 });

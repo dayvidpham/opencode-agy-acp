@@ -15,6 +15,7 @@ import {
 import {
   defaultTraceDir,
   getSessionControlMtime,
+  groupAndSortRuns,
   readSessionTraces,
   takeSessionControlRequests,
   writeSessionTraces,
@@ -27,7 +28,7 @@ const MAX_TIMEOUT_MS = 4 * 60 * 60 * 1000; // 4 hours
 const MAX_OUTPUT_CHARS = 120_000;
 const CONTROL_POLL_INTERVAL_MS = 200;
 const HEARTBEAT_INTERVAL_MS = 2_500;
-const MAX_STORED_JOBS_PER_SESSION = 30;
+const MAX_STORED_JOBS_PER_SESSION = 100;
 
 const SKILL_ID = "opencode-agy-acp";
 const SKILL_NAME = "opencode-agy-acp";
@@ -1449,6 +1450,8 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                     metadata: {
                       ...errRes.metadata,
                       jobId: runId,
+                      startedAt,
+                      completedAt,
                       ...(isBackground ? { background: true } : {}),
                     },
                   };
@@ -1596,7 +1599,9 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                 };
               }
 
-              const ordered = [...sessionJobs].reverse();
+              const ordered = groupAndSortRuns(sessionJobs).flatMap(
+                (group) => group.runs,
+              );
               const lines = [
                 `\`agy\` jobs in this session (${ordered.length}):`,
                 ...ordered.map((j) => {

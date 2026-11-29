@@ -20,8 +20,11 @@ import type { AgyPlanEntry, AgyToolCallSummary } from "./index.ts";
 import {
   collapseConsecutiveSteps,
   getSessionTraceMtime,
+  groupAndSortRuns,
+  mergeTraceAndMessageRuns,
   readSessionTraces,
   requestRunControl,
+  type AgyTraceGroupKey,
   type AgyTraceRun,
   type AgyTraceStatus,
 } from "./trace.ts";
@@ -39,6 +42,7 @@ interface AgyRunView {
   readonly model?: string;
   readonly startedAt?: number;
   readonly completedAt?: number;
+  readonly updatedAt?: number;
   readonly currentActivity?: string;
   readonly toolCallCount: number;
   readonly toolCalls: readonly AgyToolCallSummary[];
@@ -47,6 +51,17 @@ interface AgyRunView {
   readonly latestText?: string;
   readonly charsReceived: number;
   readonly errorMessage?: string;
+}
+
+interface IndexedAgyRunView {
+  readonly run: AgyRunView;
+  readonly flatIndex: number;
+}
+
+interface IndexedAgyRunGroup {
+  readonly key: AgyTraceGroupKey;
+  readonly label: string;
+  readonly runs: readonly IndexedAgyRunView[];
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -198,37 +213,17 @@ function mergeAgyRuns(
   messageRuns: readonly AgyRunView[],
   sessionIdle: boolean,
 ): AgyRunView[] {
-  const byId = new Map<string, AgyRunView>();
-  const tracePrompts = new Set<string>();
-
-  for (const run of traceRuns) {
-    // Active server runs refresh `updatedAt` via a 2.5s heartbeat even when the
-    // parent OpenCode session is idle (e.g. detached background runs). Only age
-    // out genuinely orphaned entries if the server crashed without `finally`.
-    const effectiveStatus: AgyTraceStatus =
-      sessionIdle &&
-      isRunningStatus(run.status) &&
-      Date.now() - run.updatedAt > STALE_ZOMBIE_MS
-        ? "error"
-        : run.status;
-    byId.set(run.id, {
+  // Active server runs refresh `updatedAt` via a 2.5s heartbeat even when the
+  // parent OpenCode session is idle (e.g. detached background runs). Only age
+  // out genuinely orphaned entries if the server crashed without `finally`.
+  return mergeTraceAndMessageRuns(traceRuns, messageRuns, {
+    sessionIdle,
+    staleZombieMs: STALE_ZOMBIE_MS,
+    fromTraceRun: (run, effectiveStatus) => ({
       ...run,
       status: effectiveStatus,
-    });
-    if (run.prompt) tracePrompts.add(run.prompt);
-  }
-
-  for (const run of messageRuns) {
-    if (byId.has(run.id)) continue;
-    // Avoid duplicating a Code Mode `execute` synthetic entry when the live
-    // file-backed trace already captured that run's full steps.
-    if (run.id.includes(":agy:") && run.prompt && tracePrompts.has(run.prompt)) {
-      continue;
-    }
-    byId.set(run.id, run);
-  }
-
-  return Array.from(byId.values());
+    }),
+  });
 }
 
 function useSessionAgyRuns(
@@ -390,7 +385,21 @@ export default Plugin.define({
           () => ctx.data.session.message.list(input.sessionID),
           () => ctx.data.session.status(input.sessionID),
         );
-        const allRuns = createMemo(() => [...sessionRuns()].reverse());
+        const rawGroupedRuns = createMemo(() => groupAndSortRuns(sessionRuns()));
+        const groupedRuns = createMemo<IndexedAgyRunGroup[]>(() => {
+          let flatIndex = 0;
+          return rawGroupedRuns().map((group) => ({
+            key: group.key,
+            label: group.label,
+            runs: group.runs.map((run) => ({
+              run,
+              flatIndex: flatIndex++,
+            })),
+          }));
+        });
+        const allRuns = createMemo(() =>
+          groupedRuns().flatMap((group) => group.runs.map((entry) => entry.run)),
+        );
         const hasRunning = createMemo(() =>
           allRuns().some((r) => isRunningStatus(r.status)),
         );
@@ -404,16 +413,22 @@ export default Plugin.define({
         const [pendingControl, setPendingControl] = createSignal<
           Record<string, "cancelling" | "backgrounding">
         >({});
-        const [selectedIndex, setSelectedIndex] = createSignal(0);
+        const [selectedRunId, setSelectedRunId] = createSignal<
+          string | undefined
+        >(undefined);
+        const selectedIndex = createMemo(() => {
+          const runs = allRuns();
+          if (runs.length === 0) return 0;
+          const id = selectedRunId();
+          if (id) {
+            const idx = runs.findIndex((r) => r.id === id);
+            if (idx !== -1) return idx;
+          }
+          return 0;
+        });
 
         createEffect(() => {
           const runs = allRuns();
-          const count = runs.length;
-          if (count === 0) {
-            setSelectedIndex(0);
-          } else if (selectedIndex() >= count) {
-            setSelectedIndex(count - 1);
-          }
 
           // Clear optimistic control badges once the trace reflects the state change.
           const pending = pendingControl();
@@ -469,9 +484,11 @@ export default Plugin.define({
         };
 
         const moveSelection = (delta: number) => {
-          const count = allRuns().length;
+          const runs = allRuns();
+          const count = runs.length;
           if (count === 0) return;
-          setSelectedIndex((idx) => (idx + delta + count) % count);
+          const nextIdx = (selectedIndex() + delta + count) % count;
+          setSelectedRunId(runs[nextIdx]?.id);
         };
 
         let scroll:
@@ -724,116 +741,135 @@ export default Plugin.define({
                   }}
                 >
                   <box flexDirection="column" gap={1} minWidth={0}>
-                    <For each={allRuns()}>
-                      {(run, index) => {
-                        const duration = createMemo(() =>
-                          formatDuration(run.startedAt, run.completedAt ?? now()),
-                        );
-                        const expanded = createMemo(() => isExpanded(run));
-                        const selected = createMemo(() => index() === selectedIndex());
-                        const pending = createMemo(() => pendingControl()[run.id]);
-                        const statusGlyph = createMemo(() =>
-                          isRunningStatus(run.status)
-                            ? "●"
-                            : run.status === "completed"
-                              ? "✓"
-                              : run.status === "cancelled"
-                                ? "⊘"
-                                : "✗",
-                        );
-                        const statusLabel = createMemo(() => {
-                          const p = pending();
-                          if (p === "cancelling") return "cancelling…";
-                          if (p === "backgrounding") return "backgrounding…";
-                          return run.background ? `${run.status} (bg)` : run.status;
-                        });
-                        return (
-                          <box
-                            flexDirection="column"
-                            border={["left"]}
-                            borderColor={
-                              selected() ? ctx.theme.text.base : ctx.theme.border.base
+                    <For each={groupedRuns()}>
+                      {(group) => (
+                        <box flexDirection="column" gap={1} minWidth={0}>
+                          <text
+                            fg={
+                              group.key === "running"
+                                ? ctx.theme.text.base
+                                : group.key === "interrupted"
+                                  ? ctx.theme.text.feedback.warning.base
+                                  : ctx.theme.text.muted
                             }
-                            backgroundColor={ctx.theme.background.raised.base}
-                            paddingLeft={2}
-                            paddingRight={2}
-                            paddingTop={1}
-                            paddingBottom={1}
-                            gap={expanded() ? 1 : 0}
+                            wrapMode="none"
+                            truncate
                           >
-                            <box flexDirection="column">
-                              <box
-                                flexDirection="row"
-                                justifyContent="space-between"
-                                gap={1}
-                              >
+                            {`${group.label} (${group.runs.length})`}
+                          </text>
+                          <For each={group.runs}>
+                            {(entry) => {
+                              const run = entry.run;
+                              const duration = createMemo(() =>
+                                formatDuration(run.startedAt, run.completedAt ?? now()),
+                              );
+                              const expanded = createMemo(() => isExpanded(run));
+                              const selected = createMemo(
+                                () => entry.flatIndex === selectedIndex(),
+                              );
+                              const pending = createMemo(() => pendingControl()[run.id]);
+                              const statusGlyph = createMemo(() =>
+                                isRunningStatus(run.status)
+                                  ? "●"
+                                  : run.status === "completed"
+                                    ? "✓"
+                                    : run.status === "cancelled"
+                                      ? "⊘"
+                                      : "✗",
+                              );
+                              const statusLabel = createMemo(() => {
+                                const p = pending();
+                                if (p === "cancelling") return "cancelling…";
+                                if (p === "backgrounding") return "backgrounding…";
+                                return run.background ? `${run.status} (bg)` : run.status;
+                              });
+                              return (
                                 <box
-                                  flexGrow={1}
-                                  flexShrink={1}
-                                  minWidth={0}
-                                  onMouseUp={() => {
-                                    setSelectedIndex(index());
-                                    toggleRun(run);
-                                  }}
+                                  flexDirection="column"
+                                  border={["left"]}
+                                  borderColor={
+                                    selected() ? ctx.theme.text.base : ctx.theme.border.base
+                                  }
+                                  backgroundColor={ctx.theme.background.raised.base}
+                                  paddingLeft={2}
+                                  paddingRight={2}
+                                  paddingTop={1}
+                                  paddingBottom={1}
+                                  gap={expanded() ? 1 : 0}
                                 >
-                                  <text
-                                    fg={
-                                      run.status === "error"
-                                        ? ctx.theme.text.feedback.error.base
-                                        : run.status === "cancelled"
-                                          ? ctx.theme.text.feedback.warning.base
-                                          : ctx.theme.text.base
-                                    }
-                                    wrapMode="none"
-                                    truncate
-                                  >
-                                    {`${expanded() ? "▾" : "▸"} ${statusGlyph()} ${statusLabel()}${run.model ? ` · ${run.model}` : ""}${duration() ? ` · ${duration()}` : ""}${run.toolCallCount > 0 ? ` · ${run.toolCallCount} ${run.toolCallCount === 1 ? "step" : "steps"}` : ""}${run.agySessionId ? ` · ${shortId(run.agySessionId)}` : ""}`}
-                                  </text>
-                                </box>
-                                <Show when={isRunningStatus(run.status)}>
-                                  <box flexDirection="row" gap={1} flexShrink={0}>
-                                    <Show when={!run.background && !pending()}>
-                                      <text
-                                        fg={ctx.theme.text.muted}
-                                        wrapMode="none"
-                                        flexShrink={0}
+                                  <box flexDirection="column">
+                                    <box
+                                      flexDirection="row"
+                                      justifyContent="space-between"
+                                      gap={1}
+                                    >
+                                      <box
+                                        flexGrow={1}
+                                        flexShrink={1}
+                                        minWidth={0}
                                         onMouseUp={() => {
-                                          setSelectedIndex(index());
-                                          backgroundRun(run);
+                                          setSelectedRunId(run.id);
+                                          toggleRun(run);
                                         }}
                                       >
-                                        [b bg]
-                                      </text>
-                                    </Show>
-                                    <Show when={pending() !== "cancelling"}>
-                                      <text
-                                        fg={ctx.theme.text.feedback.warning.base}
-                                        wrapMode="none"
-                                        flexShrink={0}
+                                        <text
+                                          fg={
+                                            run.status === "error"
+                                              ? ctx.theme.text.feedback.error.base
+                                              : run.status === "cancelled"
+                                                ? ctx.theme.text.feedback.warning.base
+                                                : ctx.theme.text.base
+                                          }
+                                          wrapMode="none"
+                                          truncate
+                                        >
+                                          {`${expanded() ? "▾" : "▸"} ${statusGlyph()} ${statusLabel()}${run.model ? ` · ${run.model}` : ""}${duration() ? ` · ${duration()}` : ""}${run.toolCallCount > 0 ? ` · ${run.toolCallCount} ${run.toolCallCount === 1 ? "step" : "steps"}` : ""}${run.agySessionId ? ` · ${shortId(run.agySessionId)}` : ""}`}
+                                        </text>
+                                      </box>
+                                      <Show when={isRunningStatus(run.status)}>
+                                        <box flexDirection="row" gap={1} flexShrink={0}>
+                                          <Show when={!run.background && !pending()}>
+                                            <text
+                                              fg={ctx.theme.text.muted}
+                                              wrapMode="none"
+                                              flexShrink={0}
+                                              onMouseUp={() => {
+                                                setSelectedRunId(run.id);
+                                                backgroundRun(run);
+                                              }}
+                                            >
+                                              [b bg]
+                                            </text>
+                                          </Show>
+                                          <Show when={pending() !== "cancelling"}>
+                                            <text
+                                              fg={ctx.theme.text.feedback.warning.base}
+                                              wrapMode="none"
+                                              flexShrink={0}
+                                              onMouseUp={() => {
+                                                setSelectedRunId(run.id);
+                                                cancelRun(run);
+                                              }}
+                                            >
+                                              {isNarrowControls() ? "[x]" : "[x cancel]"}
+                                            </text>
+                                          </Show>
+                                        </box>
+                                      </Show>
+                                    </box>
+                                    <Show when={!expanded() && run.prompt}>
+                                      <box
                                         onMouseUp={() => {
-                                          setSelectedIndex(index());
-                                          cancelRun(run);
+                                          setSelectedRunId(run.id);
+                                          toggleRun(run);
                                         }}
                                       >
-                                        {isNarrowControls() ? "[x]" : "[x cancel]"}
-                                      </text>
+                                        <text fg={ctx.theme.text.muted} wrapMode="none" truncate>
+                                          {`  ${truncateLine(run.prompt, 120)}`}
+                                        </text>
+                                      </box>
                                     </Show>
                                   </box>
-                                </Show>
-                              </box>
-                              <Show when={!expanded() && run.prompt}>
-                                <box
-                                  onMouseUp={() => {
-                                    setSelectedIndex(index());
-                                    toggleRun(run);
-                                  }}
-                                >
-                                  <text fg={ctx.theme.text.muted} wrapMode="none" truncate>
-                                    {`  ${truncateLine(run.prompt, 120)}`}
-                                  </text>
-                                </box>
-                              </Show>
-                            </box>
 
                             <Show when={expanded()}>
                               <box flexDirection="column" gap={1}>
@@ -974,9 +1010,12 @@ export default Plugin.define({
                                 </Show>
                               </box>
                             </Show>
-                          </box>
-                        );
-                      }}
+                                </box>
+                              );
+                            }}
+                          </For>
+                        </box>
+                      )}
                     </For>
                   </box>
                 </scrollbox>
