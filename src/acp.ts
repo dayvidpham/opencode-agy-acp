@@ -4,6 +4,7 @@
 // draining, cancellation, and process-reaping hygiene proven in Pasture's
 // OpenCode 2.0 plugin.
 
+import { existsSync } from "node:fs";
 import type {
   AcpPermissionOutcome,
   AcpRequestPermissionParams,
@@ -117,6 +118,28 @@ export function buildScrubbedEnv(
   return out;
 }
 
+export function buildDefaultAcpArgs(
+  deps: {
+    readonly platform?: string;
+    readonly pathExists?: (path: string) => boolean;
+  } = {},
+): string[] {
+  const platform = deps.platform ?? process.platform;
+  const checkExists = deps.pathExists ?? existsSync;
+  const args = ["acp"];
+  // `agy` 1.5.x's Linux `sbox` sandbox does not mount `/nix` or
+  // `/run/current-system` by default, causing `sbox: exec /proc/self/exe: no
+  // such file or directory` when `agy` and its glibc interpreter live in
+  // `/nix/store`. Both paths are root-owned / read-only to unprivileged users.
+  if (platform === "linux" && checkExists("/nix/store")) {
+    args.push("--add-dir", "/nix");
+    if (checkExists("/run/current-system")) {
+      args.push("--add-dir", "/run/current-system");
+    }
+  }
+  return args;
+}
+
 function defaultSpawn(opts: {
   cmd: string[];
   cwd?: string;
@@ -199,7 +222,7 @@ export class AcpClient {
     this.stderrBuffer = "";
 
     const binary = this.options.binary ?? process.env.AGY_BIN ?? "agy";
-    const args = this.options.args ?? ["acp"];
+    const args = this.options.args ?? buildDefaultAcpArgs();
     const spawn = this.options.spawn ?? defaultSpawn;
     const env = buildScrubbedEnv(this.options.env);
 

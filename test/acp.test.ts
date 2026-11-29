@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, test } from "bun:test";
 import {
   AcpClient,
+  buildDefaultAcpArgs,
   buildScrubbedEnv,
   type AcpProcessLike,
   type AcpSpawner,
@@ -158,6 +159,35 @@ describe("buildScrubbedEnv", () => {
     expect(scrubbed.OPENAI_API_KEY).toBeUndefined();
     expect(scrubbed.ANTHROPIC_API_KEY).toBeUndefined();
     expect(scrubbed.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+  });
+
+  test("buildDefaultAcpArgs appends --add-dir /nix and /run/current-system on Linux NixOS hosts", () => {
+    expect(
+      buildDefaultAcpArgs({
+        platform: "linux",
+        pathExists: (p) => p === "/nix/store" || p === "/run/current-system",
+      }),
+    ).toEqual([
+      "acp",
+      "--add-dir",
+      "/nix",
+      "--add-dir",
+      "/run/current-system",
+    ]);
+
+    expect(
+      buildDefaultAcpArgs({
+        platform: "linux",
+        pathExists: () => false,
+      }),
+    ).toEqual(["acp"]);
+
+    expect(
+      buildDefaultAcpArgs({
+        platform: "darwin",
+        pathExists: () => true,
+      }),
+    ).toEqual(["acp"]);
   });
 });
 
