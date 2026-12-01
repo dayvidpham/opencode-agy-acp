@@ -51,10 +51,13 @@ Only use models from the **`gemini-4`** and **`claude-5-5`** families. **Prefer 
 | `claude-sonnet-5-5-*` | `low`, `medium`, `high` | Secondary cross-model option for careful code reviews and clean edits. |
 | `claude-opus-5-5-*` | `low`, `medium`, `high` | Secondary cross-model option for second-opinion reviews on risky diffs or gnarly refactors. |
 
-## Session continuity & timeouts
+## Session continuity, mid-flight steering (`delivery`), & timeouts
 
-- **Fresh by default:** Omit `session_id` to start a fresh `agy` session. There is no implicit warm reuse, and multiple `agy` calls can run concurrently.
+- **Fresh by default:** Omit `session_id` to start a fresh `agy` session. There is no implicit warm reuse, and multiple `agy` calls on different sessions can run concurrently.
 - **Continuing a specific session:** Pass `session_id` (from a prior result's `[agy_session_id: ...]` footer or `metadata.agySessionId`) to explicitly continue that `agy` session via ACP `session/load`. If `session/load` fails, the tool returns `AGY_ERROR [SESSION_LOAD_FAILED]` instead of silently starting a new session.
+- **Steering vs. queueing an active session (`delivery`):** Calls to the same `session_id` never spawn racing parallel `agy acp` processes:
+  - `delivery: "steer"` *(default)* — if `session_id` already has an active turn running, cancels the in-flight turn via ACP `session/cancel` (suppressing any premature background wakeup), waits for it to flush, and immediately resumes `session_id` with your new prompt. Use this for mid-flight owner corrections or redirections.
+  - `delivery: "queue"` — waits for the active turn on `session_id` to finish naturally before loading and running the follow-up prompt.
 - **Timeouts:** Default `timeout_ms` is 15 minutes (`900000`), max 4 hours (`14400000`). On `AGY_ERROR [TIMEOUT]`, do **not** restart from scratch — pass `session_id` from `metadata.agySessionId` and `timeout_ms` from `metadata.suggestedNextTimeoutMs` with a continuation prompt (e.g., `"Continue from where you left off and finish the task."`).
 
 ## Handling `AGY_ERROR [CODE]`

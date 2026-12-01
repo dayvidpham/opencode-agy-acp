@@ -37,10 +37,14 @@ export type AgyTraceStatus =
   | "error"
   | "cancelled";
 
+export type AgyCancelSource = "opencode" | "job_tool" | "tui" | "steer";
+
 export interface AgyTraceRun {
   readonly id: string;
   readonly status: AgyTraceStatus;
   readonly background?: boolean;
+  readonly queued?: boolean;
+  readonly cancelSource?: AgyCancelSource | string;
   readonly prompt: string;
   readonly agySessionId?: string;
   readonly model?: string;
@@ -88,7 +92,15 @@ export function trimSessionTraces(
     return active.slice(-maxRuns);
   }
   const keepSettledCount = maxRuns - active.length;
+  const activeSessionIds = new Set(
+    active.map((r) => r.agySessionId).filter((s): s is string => Boolean(s)),
+  );
   settled.sort((a, b) => {
+    const aPinned =
+      a.agySessionId && activeSessionIds.has(a.agySessionId) ? 1 : 0;
+    const bPinned =
+      b.agySessionId && activeSessionIds.has(b.agySessionId) ? 1 : 0;
+    if (aPinned !== bPinned) return aPinned - bPinned;
     const aTime = a.completedAt ?? a.updatedAt ?? a.startedAt;
     const bTime = b.completedAt ?? b.updatedAt ?? b.startedAt;
     return aTime - bTime;
@@ -442,6 +454,227 @@ export function mergeTraceAndMessageRuns<T extends AgyMergeableRun>(
     if (emittedIds.has(id)) continue;
     out.push(traced);
     emittedIds.add(id);
+  }
+
+  return out;
+}
+
+export interface AgyConsolidatableRun {
+  readonly id: string;
+  readonly status: AgyTraceStatus;
+  readonly background?: boolean;
+  readonly queued?: boolean;
+  readonly cancelSource?: string;
+  readonly prompt: string;
+  readonly agySessionId?: string;
+  readonly model?: string;
+  readonly startedAt?: number;
+  readonly completedAt?: number;
+  readonly updatedAt?: number;
+  readonly currentActivity?: string;
+  readonly toolCallCount: number;
+  readonly toolCalls: readonly AgyTraceToolCall[];
+  readonly plan: readonly AgyTracePlanEntry[];
+  readonly latestThought?: string;
+  readonly latestText?: string;
+  readonly charsReceived: number;
+  readonly errorMessage?: string;
+}
+
+export interface AgyConsolidatedSession<
+  T extends AgyConsolidatableRun = AgyConsolidatableRun,
+> extends AgyConsolidatableRun {
+  readonly turns: readonly T[];
+  readonly controlTargetIds: readonly string[];
+}
+
+export function computeTurnsDurationMs(
+  turns: readonly {
+    readonly status: AgyTraceStatus;
+    readonly queued?: boolean;
+    readonly startedAt?: number;
+    readonly completedAt?: number;
+    readonly updatedAt?: number;
+  }[],
+  nowMs: number,
+): number | undefined {
+  const intervals: Array<[number, number]> = [];
+  for (const turn of turns) {
+    if (turn.startedAt === undefined) continue;
+    const isRunning = turn.status === "running" || turn.status === "streaming";
+    if (isRunning && turn.queued) continue;
+    const end = isRunning
+      ? Math.max(turn.startedAt, nowMs)
+      : Math.max(
+          turn.startedAt,
+          turn.completedAt ?? turn.updatedAt ?? turn.startedAt,
+        );
+    intervals.push([turn.startedAt, end]);
+  }
+  if (intervals.length === 0) {
+    const firstStart = turns.find((t) => t.startedAt !== undefined)?.startedAt;
+    return firstStart !== undefined ? Math.max(0, nowMs - firstStart) : undefined;
+  }
+  intervals.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let [curStart, curEnd] = intervals[0]!;
+  for (let i = 1; i < intervals.length; i++) {
+    const [s, e] = intervals[i]!;
+    if (s <= curEnd) {
+      if (e > curEnd) curEnd = e;
+    } else {
+      total += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    }
+  }
+  total += curEnd - curStart;
+  return total;
+}
+
+/**
+ * Consolidates per-invocation `agy` runs that share the same `agySessionId`
+ * into a single session trajectory containing ordered chronological `turns`.
+ * Runs without `agySessionId` remain standalone single-turn trajectories.
+ */
+export function consolidateRunsBySession<T extends AgyConsolidatableRun>(
+  runs: readonly T[],
+): Array<AgyConsolidatedSession<T>> {
+  const buckets = new Map<
+    string,
+    { sessionId?: string; items: Array<{ run: T; seq: number }> }
+  >();
+
+  runs.forEach((run, seq) => {
+    const sid = run.agySessionId?.trim();
+    const key = sid ? `session:${sid}` : `run:${run.id}`;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = { sessionId: sid || undefined, items: [] };
+      buckets.set(key, bucket);
+    }
+    bucket.items.push({ run, seq });
+  });
+
+  const out: Array<AgyConsolidatedSession<T>> = [];
+
+  for (const [, bucket] of buckets.entries()) {
+    const { sessionId, items } = bucket;
+    const orderedItems = [...items].sort((a, b) => {
+      if (
+        a.run.startedAt !== undefined &&
+        b.run.startedAt !== undefined &&
+        a.run.startedAt !== b.startedAt
+      ) {
+        return a.run.startedAt - b.run.startedAt;
+      }
+      return a.seq - b.seq;
+    });
+
+    const turns = orderedItems.map((x) => x.run);
+    const activeTurns = turns.filter(
+      (t) => t.status === "running" || t.status === "streaming",
+    );
+    const primaryActive =
+      activeTurns.find((t) => !t.queued) ?? activeTurns[0];
+    const latestTurn = turns[turns.length - 1]!;
+    const displayTurn = primaryActive ?? latestTurn;
+
+    const status: AgyTraceStatus =
+      activeTurns.length > 0
+        ? activeTurns.some((t) => t.status === "running")
+          ? "running"
+          : "streaming"
+        : latestTurn.status;
+
+    const background =
+      activeTurns.length > 0
+        ? activeTurns.every((t) => t.background === true)
+        : latestTurn.background;
+
+    const queued =
+      activeTurns.length > 0 && activeTurns.every((t) => t.queued === true);
+
+    const cancelSource =
+      activeTurns.length > 0 ? undefined : latestTurn.cancelSource;
+
+    let model: string | undefined;
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const m = turns[i]?.model?.trim();
+      if (m) {
+        model = m;
+        break;
+      }
+    }
+
+    const startedAt = primaryActive
+      ? primaryActive.startedAt
+      : turns.find((t) => t.startedAt !== undefined)?.startedAt;
+
+    let completedAt: number | undefined;
+    if (activeTurns.length === 0) {
+      for (const t of turns) {
+        const end = t.completedAt ?? t.updatedAt ?? t.startedAt;
+        if (end !== undefined && (completedAt === undefined || end > completedAt)) {
+          completedAt = end;
+        }
+      }
+    }
+
+    let updatedAt: number | undefined;
+    for (const t of turns) {
+      const u = t.updatedAt ?? t.completedAt ?? t.startedAt;
+      if (u !== undefined && (updatedAt === undefined || u > updatedAt)) {
+        updatedAt = u;
+      }
+    }
+
+    const plan =
+      displayTurn.plan.length > 0
+        ? displayTurn.plan
+        : ([...turns].reverse().find((t) => t.plan.length > 0)?.plan ?? []);
+
+    const controlTargetIds =
+      activeTurns.length > 0
+        ? Array.from(
+            new Set([
+              ...(sessionId ? [`session:${sessionId}`] : []),
+              ...activeTurns.map((t) => t.id),
+            ]),
+          )
+        : [];
+
+    out.push({
+      id: sessionId ? `session:${sessionId}` : latestTurn.id,
+      status,
+      ...(background ? { background: true } : {}),
+      ...(queued ? { queued: true } : {}),
+      ...(cancelSource ? { cancelSource } : {}),
+      prompt: latestTurn.prompt,
+      ...(sessionId ? { agySessionId: sessionId } : {}),
+      ...(model ? { model } : {}),
+      ...(startedAt !== undefined ? { startedAt } : {}),
+      ...(completedAt !== undefined ? { completedAt } : {}),
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
+      ...(displayTurn.currentActivity
+        ? { currentActivity: displayTurn.currentActivity }
+        : {}),
+      toolCallCount: turns.reduce((sum, t) => sum + t.toolCallCount, 0),
+      toolCalls: turns.flatMap((t) => t.toolCalls),
+      plan,
+      ...(displayTurn.latestThought
+        ? { latestThought: displayTurn.latestThought }
+        : {}),
+      ...(displayTurn.latestText
+        ? { latestText: displayTurn.latestText }
+        : {}),
+      charsReceived: turns.reduce((sum, t) => sum + t.charsReceived, 0),
+      ...(status === "error" && latestTurn.errorMessage
+        ? { errorMessage: latestTurn.errorMessage }
+        : {}),
+      turns,
+      controlTargetIds,
+    });
   }
 
   return out;

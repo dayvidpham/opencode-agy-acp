@@ -19,11 +19,14 @@ import {
 import type { AgyPlanEntry, AgyToolCallSummary } from "./index.ts";
 import {
   collapseConsecutiveSteps,
+  computeTurnsDurationMs,
+  consolidateRunsBySession,
   getSessionTraceMtime,
   groupAndSortRuns,
   mergeTraceAndMessageRuns,
   readSessionTraces,
   requestRunControl,
+  type AgyConsolidatedSession,
   type AgyTraceGroupKey,
   type AgyTraceRun,
   type AgyTraceStatus,
@@ -31,12 +34,15 @@ import {
 
 const PANEL_NAME = "agy-trace";
 const RECENT_STEPS_LIMIT = 15;
+const SETTLED_TURN_STEPS_LIMIT = 5;
 const STALE_ZOMBIE_MS = 15_000;
 
-interface AgyRunView {
+interface AgyTurnView {
   readonly id: string;
   readonly status: AgyTraceStatus;
   readonly background?: boolean;
+  readonly queued?: boolean;
+  readonly cancelSource?: string;
   readonly prompt: string;
   readonly agySessionId?: string;
   readonly model?: string;
@@ -52,6 +58,8 @@ interface AgyRunView {
   readonly charsReceived: number;
   readonly errorMessage?: string;
 }
+
+type AgyRunView = AgyConsolidatedSession<AgyTurnView>;
 
 interface IndexedAgyRunView {
   readonly run: AgyRunView;
@@ -118,8 +126,8 @@ function parsePlan(value: unknown): AgyPlanEntry[] {
   return out;
 }
 
-function extractAgyRunsFromMessages(messages: readonly unknown[]): AgyRunView[] {
-  const runs: AgyRunView[] = [];
+function extractAgyRunsFromMessages(messages: readonly unknown[]): AgyTurnView[] {
+  const runs: AgyTurnView[] = [];
   for (const rawMessage of messages) {
     const msg = asRecord(rawMessage);
     if (msg?.type !== "assistant" || !Array.isArray(msg.content)) continue;
@@ -145,6 +153,8 @@ function extractAgyRunsFromMessages(messages: readonly unknown[]): AgyRunView[] 
         const errorObj = asRecord(state?.error);
         const background =
           meta.background === true || input?.background === true;
+        const queued = meta.queued === true && status === "running";
+        const cancelSource = asString(meta.cancelSource);
         const effectivePartStatus: AgyTraceStatus =
           meta.cancelled === true
             ? "cancelled"
@@ -156,6 +166,8 @@ function extractAgyRunsFromMessages(messages: readonly unknown[]): AgyRunView[] 
           id: asString(meta.jobId) ?? asString(part.id) ?? `agy-${runs.length + 1}`,
           status: effectivePartStatus,
           ...(background ? { background: true } : {}),
+          ...(queued ? { queued: true } : {}),
+          ...(cancelSource ? { cancelSource } : {}),
           prompt: asString(input?.prompt) ?? "",
           agySessionId: asString(meta.agySessionId) ?? asString(input?.session_id),
           model: asString(meta.model) ?? asString(input?.model),
@@ -210,13 +222,13 @@ function extractAgyRunsFromMessages(messages: readonly unknown[]): AgyRunView[] 
 
 function mergeAgyRuns(
   traceRuns: readonly AgyTraceRun[],
-  messageRuns: readonly AgyRunView[],
+  messageRuns: readonly AgyTurnView[],
   sessionIdle: boolean,
 ): AgyRunView[] {
   // Active server runs refresh `updatedAt` via a 2.5s heartbeat even when the
   // parent OpenCode session is idle (e.g. detached background runs). Only age
   // out genuinely orphaned entries if the server crashed without `finally`.
-  return mergeTraceAndMessageRuns(traceRuns, messageRuns, {
+  const mergedTurns = mergeTraceAndMessageRuns(traceRuns, messageRuns, {
     sessionIdle,
     staleZombieMs: STALE_ZOMBIE_MS,
     fromTraceRun: (run, effectiveStatus) => ({
@@ -224,6 +236,7 @@ function mergeAgyRuns(
       status: effectiveStatus,
     }),
   });
+  return consolidateRunsBySession(mergedTurns);
 }
 
 function useSessionAgyRuns(
@@ -256,9 +269,9 @@ function useSessionAgyRuns(
   );
 }
 
-function formatDuration(startedAt: number | undefined, endedAt: number): string {
-  if (!startedAt) return "";
-  const totalSeconds = Math.max(0, Math.floor((endedAt - startedAt) / 1000));
+function formatDurationMs(durationMs: number | undefined): string {
+  if (durationMs === undefined) return "";
+  const totalSeconds = Math.max(0, Math.floor(durationMs / 1000));
   if (totalSeconds < 60) return `${totalSeconds}s`;
   const mins = Math.floor(totalSeconds / 60);
   const secs = totalSeconds % 60;
@@ -474,13 +487,15 @@ export default Plugin.define({
         const cancelRun = (run: AgyRunView | undefined) => {
           if (!run || !isRunningStatus(run.status)) return;
           setPendingControl((prev) => ({ ...prev, [run.id]: "cancelling" }));
-          requestRunControl(input.sessionID, run.id, "cancel");
+          const targetId = run.controlTargetIds[0] ?? run.id;
+          requestRunControl(input.sessionID, targetId, "cancel");
         };
 
         const backgroundRun = (run: AgyRunView | undefined) => {
           if (!run || !isRunningStatus(run.status) || run.background) return;
           setPendingControl((prev) => ({ ...prev, [run.id]: "backgrounding" }));
-          requestRunControl(input.sessionID, run.id, "background");
+          const targetId = run.controlTargetIds[0] ?? run.id;
+          requestRunControl(input.sessionID, targetId, "background");
         };
 
         const moveSelection = (delta: number) => {
@@ -761,7 +776,9 @@ export default Plugin.define({
                             {(entry) => {
                               const run = entry.run;
                               const duration = createMemo(() =>
-                                formatDuration(run.startedAt, run.completedAt ?? now()),
+                                formatDurationMs(
+                                  computeTurnsDurationMs(run.turns, now()),
+                                ),
                               );
                               const expanded = createMemo(() => isExpanded(run));
                               const selected = createMemo(
@@ -770,7 +787,9 @@ export default Plugin.define({
                               const pending = createMemo(() => pendingControl()[run.id]);
                               const statusGlyph = createMemo(() =>
                                 isRunningStatus(run.status)
-                                  ? "●"
+                                  ? run.queued
+                                    ? "◌"
+                                    : "●"
                                   : run.status === "completed"
                                     ? "✓"
                                     : run.status === "cancelled"
@@ -781,8 +800,82 @@ export default Plugin.define({
                                 const p = pending();
                                 if (p === "cancelling") return "cancelling…";
                                 if (p === "backgrounding") return "backgrounding…";
-                                return run.background ? `${run.status} (bg)` : run.status;
+                                const base =
+                                  isRunningStatus(run.status) && run.queued
+                                    ? "queued"
+                                    : run.status === "cancelled" &&
+                                        run.cancelSource === "steer"
+                                      ? "steered"
+                                      : run.status;
+                                return run.background ? `${base} (bg)` : base;
                               });
+                              const renderTurnSteps = (
+                                toolCalls: readonly AgyToolCallSummary[],
+                                stepLimit: number,
+                                indent = "",
+                              ) => {
+                                const collapsed = createMemo(() =>
+                                  collapseConsecutiveSteps(toolCalls),
+                                );
+                                const showingAll = createMemo(() =>
+                                  Boolean(showAllStepsByRun()[run.id]),
+                                );
+                                const hiddenEntries = createMemo(() =>
+                                  showingAll()
+                                    ? []
+                                    : collapsed().slice(
+                                        0,
+                                        Math.max(0, collapsed().length - stepLimit),
+                                      ),
+                                );
+                                const hiddenStepCount = createMemo(() =>
+                                  hiddenEntries().reduce(
+                                    (sum, item) => sum + item.count,
+                                    0,
+                                  ),
+                                );
+                                const visibleSteps = createMemo(() =>
+                                  showingAll()
+                                    ? collapsed()
+                                    : collapsed().slice(-stepLimit),
+                                );
+                                const hasMore = createMemo(
+                                  () => collapsed().length > stepLimit,
+                                );
+                                return (
+                                  <box flexDirection="column">
+                                    <text fg={ctx.theme.text.base}>
+                                      {hiddenStepCount() > 0
+                                        ? `${indent}Steps (latest ${stepLimit} of ${collapsed().length}${collapsed().length < toolCalls.length ? ` · ${toolCalls.length} total` : ""} · newest at bottom)`
+                                        : `${indent}Steps (${toolCalls.length} · newest at bottom)`}
+                                    </text>
+                                    <Show when={hasMore()}>
+                                      <text
+                                        fg={ctx.theme.text.muted}
+                                        onMouseUp={() => toggleAllSteps(run.id)}
+                                      >
+                                        {hiddenStepCount() > 0
+                                          ? `${indent}  ... [show ${hiddenStepCount()} earlier ${hiddenStepCount() === 1 ? "step" : "steps"}] ...`
+                                          : `${indent}  ... [show latest ${stepLimit} only] ...`}
+                                      </text>
+                                    </Show>
+                                    <For each={visibleSteps()}>
+                                      {(stepEntry) => (
+                                        <text
+                                          fg={
+                                            stepEntry.isError
+                                              ? ctx.theme.text.feedback.error.base
+                                              : ctx.theme.text.muted
+                                          }
+                                          wrapMode="word"
+                                        >
+                                          {`${indent}  ${stepEntry.icon} ${stepEntry.text}${stepEntry.count > 1 ? ` (×${stepEntry.count})` : ""}`}
+                                        </text>
+                                      )}
+                                    </For>
+                                  </box>
+                                );
+                              };
                               return (
                                 <box
                                   flexDirection="column"
@@ -823,7 +916,7 @@ export default Plugin.define({
                                           wrapMode="none"
                                           truncate
                                         >
-                                          {`${expanded() ? "▾" : "▸"} ${statusGlyph()} ${statusLabel()}${run.model ? ` · ${run.model}` : ""}${duration() ? ` · ${duration()}` : ""}${run.toolCallCount > 0 ? ` · ${run.toolCallCount} ${run.toolCallCount === 1 ? "step" : "steps"}` : ""}${run.agySessionId ? ` · ${shortId(run.agySessionId)}` : ""}`}
+                                          {`${expanded() ? "▾" : "▸"} ${statusGlyph()} ${statusLabel()}${run.model ? ` · ${run.model}` : ""}${run.turns.length > 1 ? ` · ${run.turns.length} turns` : ""}${duration() ? ` · ${duration()}` : ""}${run.toolCallCount > 0 ? ` · ${run.toolCallCount} ${run.toolCallCount === 1 ? "step" : "steps"}` : ""}${run.agySessionId ? ` · ${shortId(run.agySessionId)}` : ""}`}
                                         </text>
                                       </box>
                                       <Show when={isRunningStatus(run.status)}>
@@ -865,20 +958,91 @@ export default Plugin.define({
                                         }}
                                       >
                                         <text fg={ctx.theme.text.muted} wrapMode="none" truncate>
-                                          {`  ${truncateLine(run.prompt, 120)}`}
+                                          {`${run.turns.length > 1 ? `  [${run.turns.length}/${run.turns.length}] ` : "  "}${truncateLine(run.prompt, 120)}`}
                                         </text>
                                       </box>
                                     </Show>
                                   </box>
 
                             <Show when={expanded()}>
-                              <box flexDirection="column" gap={1}>
-                                <box flexDirection="column">
-                                  <Show when={run.background}>
-                                    <text fg={ctx.theme.text.muted} wrapMode="none" truncate>
-                                      {`job_id: ${run.id}`}
-                                    </text>
-                                  </Show>
+                              <Show
+                                when={run.turns.length > 1}
+                                fallback={
+                                  <box flexDirection="column" gap={1}>
+                                    <box flexDirection="column">
+                                      <Show when={run.background}>
+                                        <text fg={ctx.theme.text.muted} wrapMode="none" truncate>
+                                          {`job_id: ${run.turns[0]?.id ?? run.id}`}
+                                        </text>
+                                      </Show>
+                                      <Show when={run.agySessionId}>
+                                        {(sid) => (
+                                          <text fg={ctx.theme.text.muted} wrapMode="none" truncate>
+                                            {`session_id: ${sid()}`}
+                                          </text>
+                                        )}
+                                      </Show>
+                                      <Show when={run.prompt}>
+                                        <text fg={ctx.theme.text.muted} wrapMode="word">
+                                          {`prompt: ${truncateLine(run.prompt, 240)}`}
+                                        </text>
+                                      </Show>
+                                    </box>
+
+                                    <Show when={run.plan.length > 0}>
+                                      <box flexDirection="column">
+                                        <text fg={ctx.theme.text.base}>Plan</text>
+                                        <For each={run.plan}>
+                                          {(planEntry) => (
+                                            <text fg={ctx.theme.text.muted} wrapMode="word">
+                                              {`  ${planIcon(planEntry.status)} ${planEntry.content}`}
+                                            </text>
+                                          )}
+                                        </For>
+                                      </box>
+                                    </Show>
+
+                                    <Show
+                                      when={run.toolCalls.length > 0}
+                                      fallback={
+                                        <Show when={!isRunningStatus(run.status)}>
+                                          <text fg={ctx.theme.text.muted}>
+                                            (no step trace recorded for this run)
+                                          </text>
+                                        </Show>
+                                      }
+                                    >
+                                      {renderTurnSteps(run.toolCalls, RECENT_STEPS_LIMIT)}
+                                    </Show>
+
+                                    <Show when={run.latestThought}>
+                                      {(thought) => (
+                                        <text fg={ctx.theme.text.muted} wrapMode="word">
+                                          {`thought: ${thought()}`}
+                                        </text>
+                                      )}
+                                    </Show>
+
+                                    <Show when={run.latestText && isRunningStatus(run.status)}>
+                                      <text fg={ctx.theme.text.base} wrapMode="word">
+                                        {`output: ${run.latestText}`}
+                                      </text>
+                                    </Show>
+
+                                    <Show when={run.errorMessage && run.status === "error"}>
+                                      {(err) => (
+                                        <text
+                                          fg={ctx.theme.text.feedback.error.base}
+                                          wrapMode="word"
+                                        >
+                                          {`error: ${err()}`}
+                                        </text>
+                                      )}
+                                    </Show>
+                                  </box>
+                                }
+                              >
+                                <box flexDirection="column" gap={1}>
                                   <Show when={run.agySessionId}>
                                     {(sid) => (
                                       <text fg={ctx.theme.text.muted} wrapMode="none" truncate>
@@ -886,129 +1050,144 @@ export default Plugin.define({
                                       </text>
                                     )}
                                   </Show>
-                                  <Show when={run.prompt}>
-                                    <text fg={ctx.theme.text.muted} wrapMode="word">
-                                      {`prompt: ${truncateLine(run.prompt, 240)}`}
-                                    </text>
-                                  </Show>
-                                </box>
 
-                                <Show when={run.plan.length > 0}>
-                                  <box flexDirection="column">
-                                    <text fg={ctx.theme.text.base}>Plan</text>
-                                    <For each={run.plan}>
-                                      {(entry) => (
-                                        <text fg={ctx.theme.text.muted} wrapMode="word">
-                                          {`  ${planIcon(entry.status)} ${entry.content}`}
-                                        </text>
-                                      )}
-                                    </For>
-                                  </box>
-                                </Show>
-
-                                <Show
-                                  when={run.toolCalls.length > 0}
-                                  fallback={
-                                    <Show when={!isRunningStatus(run.status)}>
-                                      <text fg={ctx.theme.text.muted}>
-                                        (no step trace recorded for this run)
-                                      </text>
-                                    </Show>
-                                  }
-                                >
-                                  {(() => {
-                                    const collapsed = createMemo(() =>
-                                      collapseConsecutiveSteps(run.toolCalls),
-                                    );
-                                    const showingAll = createMemo(() =>
-                                      Boolean(showAllStepsByRun()[run.id]),
-                                    );
-                                    const hiddenEntries = createMemo(() =>
-                                      showingAll()
-                                        ? []
-                                        : collapsed().slice(
-                                            0,
-                                            Math.max(
-                                              0,
-                                              collapsed().length - RECENT_STEPS_LIMIT,
-                                            ),
-                                          ),
-                                    );
-                                    const hiddenStepCount = createMemo(() =>
-                                      hiddenEntries().reduce(
-                                        (sum, entry) => sum + entry.count,
-                                        0,
-                                      ),
-                                    );
-                                    const visibleSteps = createMemo(() =>
-                                      showingAll()
-                                        ? collapsed()
-                                        : collapsed().slice(-RECENT_STEPS_LIMIT),
-                                    );
-                                    const hasMore = createMemo(
-                                      () => collapsed().length > RECENT_STEPS_LIMIT,
-                                    );
-                                    return (
-                                      <box flexDirection="column">
-                                        <text fg={ctx.theme.text.base}>
-                                          {hiddenStepCount() > 0
-                                            ? `Steps (latest ${RECENT_STEPS_LIMIT} of ${collapsed().length}${collapsed().length < run.toolCalls.length ? ` · ${run.toolCalls.length} total` : ""} · newest at bottom)`
-                                            : `Steps (${run.toolCalls.length} · newest at bottom)`}
-                                        </text>
-                                        <Show when={hasMore()}>
+                                  <For each={run.turns}>
+                                    {(turn, turnIdx) => {
+                                      const turnRunning = createMemo(() =>
+                                        isRunningStatus(turn.status),
+                                      );
+                                      const turnDuration = createMemo(() =>
+                                        formatDurationMs(
+                                          computeTurnsDurationMs([turn], now()),
+                                        ),
+                                      );
+                                      const turnGlyph = createMemo(() =>
+                                        turnRunning()
+                                          ? turn.queued
+                                            ? "◌"
+                                            : "●"
+                                          : turn.status === "completed"
+                                            ? "✓"
+                                            : turn.status === "cancelled"
+                                              ? "⊘"
+                                              : "✗",
+                                      );
+                                      const turnStatusText = createMemo(() => {
+                                        const base =
+                                          turnRunning() && turn.queued
+                                            ? "queued"
+                                            : turn.status === "cancelled" &&
+                                                turn.cancelSource === "steer"
+                                              ? "steered"
+                                              : turn.status;
+                                        return turn.background
+                                          ? `${base} (bg)`
+                                          : base;
+                                      });
+                                      const isLatestTurn = createMemo(
+                                        () => turnIdx() === run.turns.length - 1,
+                                      );
+                                      return (
+                                        <box flexDirection="column">
                                           <text
-                                            fg={ctx.theme.text.muted}
-                                            onMouseUp={() => toggleAllSteps(run.id)}
+                                            fg={
+                                              turn.status === "error"
+                                                ? ctx.theme.text.feedback.error.base
+                                                : turn.status === "cancelled" &&
+                                                    turn.cancelSource !== "steer"
+                                                  ? ctx.theme.text.feedback.warning.base
+                                                  : turnRunning()
+                                                    ? ctx.theme.text.base
+                                                    : ctx.theme.text.muted
+                                            }
+                                            wrapMode="none"
+                                            truncate
                                           >
-                                            {hiddenStepCount() > 0
-                                              ? `  ... [show ${hiddenStepCount()} earlier ${hiddenStepCount() === 1 ? "step" : "steps"}] ...`
-                                              : `  ... [show latest ${RECENT_STEPS_LIMIT} only] ...`}
+                                            {`Prompt ${turnIdx() + 1} · ${turnGlyph()} ${turnStatusText()}${turnDuration() ? ` · ${turnDuration()}` : ""}${turn.toolCallCount > 0 ? ` · ${turn.toolCallCount} ${turn.toolCallCount === 1 ? "step" : "steps"}` : ""}${turn.background && turnRunning() ? ` · job=${shortId(turn.id)}` : ""}`}
                                           </text>
-                                        </Show>
-                                        <For each={visibleSteps()}>
-                                          {(entry) => (
+
+                                          <Show when={turn.prompt}>
+                                            <text fg={ctx.theme.text.muted} wrapMode="word">
+                                              {`  ${truncateLine(turn.prompt, 240)}`}
+                                            </text>
+                                          </Show>
+
+                                          <Show
+                                            when={
+                                              turn.plan.length > 0 &&
+                                              (turnRunning() || isLatestTurn())
+                                            }
+                                          >
+                                            <box flexDirection="column">
+                                              <text fg={ctx.theme.text.base}>
+                                                {"  Plan"}
+                                              </text>
+                                              <For each={turn.plan}>
+                                                {(planEntry) => (
+                                                  <text
+                                                    fg={ctx.theme.text.muted}
+                                                    wrapMode="word"
+                                                  >
+                                                    {`    ${planIcon(planEntry.status)} ${planEntry.content}`}
+                                                  </text>
+                                                )}
+                                              </For>
+                                            </box>
+                                          </Show>
+
+                                          <Show when={turn.toolCalls.length > 0}>
+                                            {renderTurnSteps(
+                                              turn.toolCalls,
+                                              turnRunning() || isLatestTurn()
+                                                ? RECENT_STEPS_LIMIT
+                                                : SETTLED_TURN_STEPS_LIMIT,
+                                              "  ",
+                                            )}
+                                          </Show>
+
+                                          <Show when={turn.latestThought && turnRunning()}>
+                                            {(thought) => (
+                                              <text
+                                                fg={ctx.theme.text.muted}
+                                                wrapMode="word"
+                                              >
+                                                {`  thought: ${thought()}`}
+                                              </text>
+                                            )}
+                                          </Show>
+
+                                          <Show when={turn.latestText && turnRunning()}>
                                             <text
-                                              fg={
-                                                entry.isError
-                                                  ? ctx.theme.text.feedback.error.base
-                                                  : ctx.theme.text.muted
-                                              }
+                                              fg={ctx.theme.text.base}
                                               wrapMode="word"
                                             >
-                                              {`  ${entry.icon} ${entry.text}${entry.count > 1 ? ` (×${entry.count})` : ""}`}
+                                              {`  output: ${turn.latestText}`}
                                             </text>
-                                          )}
-                                        </For>
-                                      </box>
-                                    );
-                                  })()}
-                                </Show>
+                                          </Show>
 
-                                <Show when={run.latestThought}>
-                                  {(thought) => (
-                                    <text fg={ctx.theme.text.muted} wrapMode="word">
-                                      {`thought: ${thought()}`}
-                                    </text>
-                                  )}
-                                </Show>
-
-                                <Show when={run.latestText && isRunningStatus(run.status)}>
-                                  <text fg={ctx.theme.text.base} wrapMode="word">
-                                    {`output: ${run.latestText}`}
-                                  </text>
-                                </Show>
-
-                                <Show when={run.errorMessage && run.status === "error"}>
-                                  {(err) => (
-                                    <text
-                                      fg={ctx.theme.text.feedback.error.base}
-                                      wrapMode="word"
-                                    >
-                                      {`error: ${err()}`}
-                                    </text>
-                                  )}
-                                </Show>
-                              </box>
+                                          <Show
+                                            when={
+                                              turn.errorMessage &&
+                                              turn.status === "error"
+                                            }
+                                          >
+                                            {(err) => (
+                                              <text
+                                                fg={
+                                                  ctx.theme.text.feedback.error.base
+                                                }
+                                                wrapMode="word"
+                                              >
+                                                {`  error: ${err()}`}
+                                              </text>
+                                            )}
+                                          </Show>
+                                        </box>
+                                      );
+                                    }}
+                                  </For>
+                                </box>
+                              </Show>
                             </Show>
                                 </box>
                               );

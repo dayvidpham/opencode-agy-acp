@@ -258,7 +258,7 @@ export class AcpClient {
       protocolVersion: 1,
       clientInfo: {
         name: "opencode-agy-acp",
-        version: "0.2.2",
+        version: "0.3.0",
       },
       clientCapabilities: {},
     });
@@ -302,19 +302,33 @@ export class AcpClient {
   async prompt(
     sessionId: string,
     text: string,
-    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+    opts: { signal?: AbortSignal; timeoutMs?: number; cancelGraceMs?: number } = {},
   ): Promise<AcpPromptResult> {
     await this.ensureStarted();
 
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let abortGraceTimer: ReturnType<typeof setTimeout> | undefined;
+    let rejectOnAbortGrace: ((err: Error) => void) | undefined;
+    const cancelGraceMs = Math.max(50, opts.cancelGraceMs ?? 5_000);
 
     const onAbort = () => {
       void this.cancelSession(sessionId).catch(() => {});
+      if (abortGraceTimer === undefined) {
+        abortGraceTimer = setTimeout(() => {
+          rejectOnAbortGrace?.(
+            new Error(
+              `AGY_ACP_CANCELLED: prompt aborted by OpenCode (session_id=${sessionId})`,
+            ),
+          );
+        }, cancelGraceMs);
+      }
     };
 
     if (opts.signal?.aborted) {
-      throw new Error("Aborted before sending prompt to agy acp");
+      throw new Error(
+        `AGY_ACP_CANCELLED: prompt aborted before sending to agy acp (session_id=${sessionId})`,
+      );
     }
     opts.signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -324,23 +338,30 @@ export class AcpClient {
         prompt: [{ type: "text", text }],
       });
 
-      const rawResult =
-        typeof opts.timeoutMs === "number" && opts.timeoutMs > 0
-          ? await Promise.race([
-              promptPromise,
-              new Promise<never>((_, reject) => {
-                timer = setTimeout(() => {
-                  timedOut = true;
-                  void this.cancelSession(sessionId).catch(() => {});
-                  reject(
-                    new Error(
-                      `AGY_ACP_TIMEOUT: prompt exceeded ${opts.timeoutMs}ms (session_id=${sessionId})`,
-                    ),
-                  );
-                }, opts.timeoutMs);
-              }),
-            ])
-          : await promptPromise;
+      const racers: Array<Promise<unknown>> = [
+        promptPromise,
+        new Promise<never>((_, reject) => {
+          rejectOnAbortGrace = reject;
+        }),
+      ];
+
+      if (typeof opts.timeoutMs === "number" && opts.timeoutMs > 0) {
+        racers.push(
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              void this.cancelSession(sessionId).catch(() => {});
+              reject(
+                new Error(
+                  `AGY_ACP_TIMEOUT: prompt exceeded ${opts.timeoutMs}ms (session_id=${sessionId})`,
+                ),
+              );
+            }, opts.timeoutMs);
+          }),
+        );
+      }
+
+      const rawResult = await Promise.race(racers);
 
       const raw =
         rawResult !== null && typeof rawResult === "object"
@@ -353,6 +374,12 @@ export class AcpClient {
             ? raw.stop_reason
             : "end_turn";
 
+      if (opts.signal?.aborted || stopReason === "cancelled") {
+        throw new Error(
+          `AGY_ACP_CANCELLED: prompt aborted by OpenCode (session_id=${sessionId})`,
+        );
+      }
+
       return { stopReason, raw };
     } catch (error) {
       if (timedOut) throw error;
@@ -364,6 +391,7 @@ export class AcpClient {
       throw error;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      if (abortGraceTimer !== undefined) clearTimeout(abortGraceTimer);
       opts.signal?.removeEventListener("abort", onAbort);
     }
   }

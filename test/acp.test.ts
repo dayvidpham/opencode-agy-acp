@@ -26,6 +26,8 @@ import {
 import type { OpenCodePermissionAssertInput } from "../src/permissions.ts";
 import {
   collapseConsecutiveSteps,
+  computeTurnsDurationMs,
+  consolidateRunsBySession,
   groupAndSortRuns,
   mergeTraceAndMessageRuns,
   readSessionTraces,
@@ -1883,5 +1885,506 @@ describe("errors and markdown helpers", () => {
       { key: "running", ids: ["bg-active"] },
       { key: "completed", ids: ["s2", "s4", "ancient-2", "ancient-1"] },
     ]);
+  });
+
+  test("consolidates multi-turn runs sharing agySessionId into one chronological trajectory and computes active duration without idle inflation", () => {
+    const turns: AgyTraceRun[] = [
+      {
+        id: "call-1",
+        status: "cancelled",
+        cancelSource: "steer",
+        background: true,
+        prompt: "Initial worker brief",
+        agySessionId: "90c4cf47-1111-2222-3333-444444444444",
+        model: "gemini-4-neon-medium",
+        startedAt: 1_000,
+        completedAt: 61_000,
+        updatedAt: 61_000,
+        toolCallCount: 12,
+        toolCalls: [{ id: "tc-1", title: "Read file", status: "completed" }],
+        plan: [],
+        charsReceived: 100,
+      },
+      {
+        id: "call-2",
+        status: "cancelled",
+        cancelSource: "steer",
+        background: true,
+        prompt: "Owner correction: use 50",
+        agySessionId: "90c4cf47-1111-2222-3333-444444444444",
+        startedAt: 62_000,
+        completedAt: 75_000,
+        updatedAt: 75_000,
+        toolCallCount: 3,
+        toolCalls: [{ id: "tc-2", title: "Edit config", status: "completed" }],
+        plan: [],
+        charsReceived: 40,
+      },
+      {
+        id: "call-3",
+        status: "running",
+        background: true,
+        prompt: "Owner correction again: use 25",
+        agySessionId: "90c4cf47-1111-2222-3333-444444444444",
+        startedAt: 100_000, // 25s idle gap between call-2 and call-3
+        updatedAt: 110_000,
+        currentActivity: "Running tests",
+        toolCallCount: 5,
+        toolCalls: [{ id: "tc-3", title: "pytest", status: "in_progress" }],
+        plan: [{ content: "Verify 25 iterations", status: "in_progress" }],
+        charsReceived: 20,
+      },
+      {
+        id: "unrelated-call",
+        status: "completed",
+        prompt: "Separate session task",
+        agySessionId: "aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee",
+        startedAt: 2_000,
+        completedAt: 8_000,
+        updatedAt: 8_000,
+        toolCallCount: 2,
+        toolCalls: [],
+        plan: [],
+        charsReceived: 50,
+      },
+    ];
+
+    const consolidated = consolidateRunsBySession(turns);
+    expect(consolidated.length).toBe(2);
+
+    const mainSession = consolidated[0]!;
+    expect(mainSession.id).toBe("session:90c4cf47-1111-2222-3333-444444444444");
+    expect(mainSession.status).toBe("running");
+    expect(mainSession.background).toBe(true);
+    // Model carries forward from call-1 even when call-2/call-3 omitted `model`
+    expect(mainSession.model).toBe("gemini-4-neon-medium");
+    expect(mainSession.prompt).toBe("Owner correction again: use 25");
+    expect(mainSession.toolCallCount).toBe(20);
+    expect(mainSession.turns.map((t) => t.id)).toEqual(["call-1", "call-2", "call-3"]);
+    expect(mainSession.controlTargetIds).toEqual([
+      "session:90c4cf47-1111-2222-3333-444444444444",
+      "call-3",
+    ]);
+
+    // Active runtime at now=120_000: (61s - 1s) + (75s - 62s) + (120s - 100s) = 60s + 13s + 20s = 93s
+    // (excludes the 1s and 25s gaps between turns)
+    expect(computeTurnsDurationMs(mainSession.turns, 120_000)).toBe(93_000);
+
+    // Once call-3 finishes as completed, the overall session status is completed (not cancelled!)
+    const settledConsolidated = consolidateRunsBySession([
+      turns[0]!,
+      turns[1]!,
+      { ...turns[2]!, status: "completed", completedAt: 130_000, updatedAt: 130_000 },
+    ]);
+    expect(settledConsolidated.length).toBe(1);
+    expect(settledConsolidated[0]?.status).toBe("completed");
+    expect(settledConsolidated[0]?.completedAt).toBe(130_000);
+  });
+
+  test("steers an active session_id by default without parallel subprocesses or duplicate synthetic wakeups", async () => {
+    const traceDir = mkdtempSync(path.join(tmpdir(), "agy-steer-test-"));
+    const syntheticNotices: Array<Record<string, unknown>> = [];
+    let activeProcs = 0;
+    let maxConcurrentProcs = 0;
+    const cancelledTurns: number[] = [];
+    const promptsSeen: string[] = [];
+
+    let turnCounter = 0;
+    const turnStartedResolvers = new Map<number, () => void>();
+    const waitTurnPrompt = (n: number) =>
+      new Promise<void>((resolve) => {
+        if (promptsSeen.length >= n) {
+          resolve();
+          return;
+        }
+        turnStartedResolvers.set(n, resolve);
+      });
+
+    let finishTurn3!: () => void;
+    let resolveSyntheticDone!: () => void;
+    const syntheticDone = new Promise<void>((resolve) => {
+      resolveSyntheticDone = resolve;
+    });
+
+    const spawner: AcpSpawner = () => {
+      activeProcs += 1;
+      if (activeProcs > maxConcurrentProcs) maxConcurrentProcs = activeProcs;
+
+      let currentTurn = 0;
+      let pendingPromptId: number | string = 0;
+      const singleMock = createMockAcpServer((msg, send) => {
+        if (msg.method === "initialize") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { sessionId: "90c4cf47-steer" },
+          });
+        } else if (msg.method === "session/load") {
+          send({ jsonrpc: "2.0", id: msg.id, result: {} });
+        } else if (msg.method === "session/set_model") {
+          send({ jsonrpc: "2.0", id: msg.id, result: {} });
+        } else if (msg.method === "session/prompt") {
+          turnCounter += 1;
+          currentTurn = turnCounter;
+          pendingPromptId = msg.id as number | string;
+          const p = msg.params as { prompt: Array<{ text: string }> };
+          promptsSeen.push(p.prompt[0]?.text ?? "");
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "90c4cf47-steer",
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: `tc-${currentTurn}`,
+                title: `step-${currentTurn}`,
+                status: "completed",
+              },
+            },
+          });
+          if (currentTurn === 3) {
+            finishTurn3 = () => {
+              send({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "90c4cf47-steer",
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "Applied 25 iterations." },
+                  },
+                },
+              });
+              send({
+                jsonrpc: "2.0",
+                id: pendingPromptId,
+                result: { stopReason: "end_turn" },
+              });
+            };
+          }
+          turnStartedResolvers.get(currentTurn)?.();
+        } else if (msg.method === "session/cancel") {
+          cancelledTurns.push(currentTurn);
+          // Exercise both JSON-RPC error (-32800) and ACP-spec `{ stopReason: "cancelled" }`!
+          if (currentTurn === 1) {
+            send({
+              jsonrpc: "2.0",
+              id: pendingPromptId,
+              error: { code: -32800, message: "Cancelled" },
+            });
+          } else {
+            send({
+              jsonrpc: "2.0",
+              id: pendingPromptId,
+              result: { stopReason: "cancelled" },
+            });
+          }
+        }
+      });
+
+      const proc = singleMock.spawner({ cmd: ["agy", "acp"], env: {} });
+      void proc.exited.then(() => {
+        activeProcs -= 1;
+      });
+      return proc;
+    };
+
+    const toolsMap = new Map<
+      string,
+      (input: unknown, ctx: OpenCodeToolContextLike) => Promise<OpenCodeToolResult>
+    >();
+
+    const fakeCtx: OpenCodePluginContextLike = {
+      location: { directory: "/tmp/workspace" },
+      permission: { assert: async () => {} },
+      tool: {
+        transform: async (fn) => {
+          fn({
+            add: (tool) => {
+              toolsMap.set(tool.name, tool.execute);
+            },
+          });
+          return { dispose: async () => {} };
+        },
+      },
+      session: {
+        synthetic: async (input) => {
+          syntheticNotices.push(input as unknown as Record<string, unknown>);
+          if ((input as { resume?: boolean }).resume === true) {
+            resolveSyntheticDone();
+          }
+        },
+      },
+    };
+
+    try {
+      const plugin = createAgyAcpPlugin({ spawn: spawner, traceDir });
+      const dispose = await plugin.setup(fakeCtx);
+      const agyExec = toolsMap.get("agy")!;
+
+      // 1. Launch initial background worker
+      const r1 = await agyExec(
+        {
+          prompt: "Worker initial brief",
+          model: "gemini-4-neon-medium",
+          background: true,
+        },
+        { sessionID: "oc-steer", id: "call-1" },
+      );
+      expect(r1.metadata?.agySessionId).toBe("90c4cf47-steer");
+      await waitTurnPrompt(1);
+
+      // 2. Mid-flight steer #1 ("maybe every 50?")
+      const r2 = await agyExec(
+        {
+          session_id: "90c4cf47-steer",
+          prompt: "Correction 1: use 50",
+          background: true,
+        },
+        { sessionID: "oc-steer", id: "call-2" },
+      );
+      expect(r2.metadata?.sessionDelivery).toBe("steer");
+      await waitTurnPrompt(2);
+      expect(cancelledTurns).toEqual([1]);
+      expect(syntheticNotices.length).toBe(0);
+
+      // 3. Mid-flight steer #2 ("actually every 25!")
+      const r3 = await agyExec(
+        {
+          session_id: "90c4cf47-steer",
+          prompt: "Correction 2: use 25",
+          background: true,
+        },
+        { sessionID: "oc-steer", id: "call-3" },
+      );
+      expect(r3.metadata?.sessionDelivery).toBe("steer");
+      await waitTurnPrompt(3);
+      expect(cancelledTurns).toEqual([1, 2]);
+      expect(syntheticNotices.length).toBe(0);
+
+      // Never spawned parallel subprocesses against the same session!
+      expect(maxConcurrentProcs).toBe(1);
+
+      // Finish turn 3 -> exactly ONE synthetic wakeup delivered!
+      finishTurn3();
+      await syntheticDone;
+
+      expect(promptsSeen).toEqual([
+        "Worker initial brief",
+        "Correction 1: use 50",
+        "Correction 2: use 25",
+      ]);
+      expect(syntheticNotices.length).toBe(1);
+      expect(syntheticNotices[0]?.resume).toBe(true);
+      expect(String(syntheticNotices[0]?.text)).toContain("Applied 25 iterations.");
+
+      const consolidated = consolidateRunsBySession(
+        readSessionTraces("oc-steer", traceDir),
+      );
+      expect(consolidated.length).toBe(1);
+      expect(consolidated[0]?.status).toBe("completed");
+      expect(consolidated[0]?.turns.length).toBe(3);
+      expect(consolidated[0]?.toolCallCount).toBe(3);
+
+      await dispose();
+    } finally {
+      rmSync(traceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("queues follow-up prompts sequentially when delivery is 'queue' and cancels entire session from TUI", async () => {
+    const traceDir = mkdtempSync(path.join(tmpdir(), "agy-queue-test-"));
+    const syntheticNotices: Array<Record<string, unknown>> = [];
+    let activeProcs = 0;
+    let maxConcurrentProcs = 0;
+    let turnCounter = 0;
+    let finishTurn1!: () => void;
+    let finishTurn2!: () => void;
+    const turnStarted = new Map<number, () => void>();
+    const waitTurn = (n: number) =>
+      new Promise<void>((resolve) => {
+        if (turnCounter >= n) {
+          resolve();
+          return;
+        }
+        turnStarted.set(n, resolve);
+      });
+
+    let resolveFinalSynthetic!: () => void;
+    const finalSynthetic = new Promise<void>((resolve) => {
+      resolveFinalSynthetic = resolve;
+    });
+
+    const spawner: AcpSpawner = () => {
+      activeProcs += 1;
+      if (activeProcs > maxConcurrentProcs) maxConcurrentProcs = activeProcs;
+      const singleMock = createMockAcpServer((msg, send) => {
+        if (msg.method === "initialize") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { sessionId: "agy-queue-sess" },
+          });
+        } else if (msg.method === "session/load") {
+          send({ jsonrpc: "2.0", id: msg.id, result: {} });
+        } else if (msg.method === "session/prompt") {
+          turnCounter += 1;
+          const t = turnCounter;
+          const id = msg.id;
+          if (t === 1) {
+            finishTurn1 = () => {
+              send({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "agy-queue-sess",
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "Step 1 done." },
+                  },
+                },
+              });
+              send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+            };
+          } else if (t === 2) {
+            finishTurn2 = () => {
+              send({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "agy-queue-sess",
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "Step 2 done." },
+                  },
+                },
+              });
+              send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+            };
+          }
+          pendingId = id;
+          turnStarted.get(t)?.();
+        } else if (msg.method === "session/cancel") {
+          send({
+            jsonrpc: "2.0",
+            id: pendingId,
+            result: { stopReason: "cancelled" },
+          });
+        }
+      });
+      let pendingId: unknown = 0;
+      const proc = singleMock.spawner({ cmd: ["agy", "acp"], env: {} });
+      void proc.exited.then(() => {
+        activeProcs -= 1;
+      });
+      return proc;
+    };
+
+    const toolsMap = new Map<
+      string,
+      (input: unknown, ctx: OpenCodeToolContextLike) => Promise<OpenCodeToolResult>
+    >();
+
+    const fakeCtx: OpenCodePluginContextLike = {
+      location: { directory: "/tmp/workspace" },
+      permission: { assert: async () => {} },
+      tool: {
+        transform: async (fn) => {
+          fn({
+            add: (tool) => {
+              toolsMap.set(tool.name, tool.execute);
+            },
+          });
+          return { dispose: async () => {} };
+        },
+      },
+      session: {
+        synthetic: async (input) => {
+          syntheticNotices.push(input as unknown as Record<string, unknown>);
+          if ((input as { resume?: boolean }).resume === true) {
+            resolveFinalSynthetic();
+          }
+        },
+      },
+    };
+
+    try {
+      const plugin = createAgyAcpPlugin({ spawn: spawner, traceDir });
+      const dispose = await plugin.setup(fakeCtx);
+      const agyExec = toolsMap.get("agy")!;
+
+      await agyExec(
+        { prompt: "Step 1", background: true },
+        { sessionID: "oc-queue", id: "q-1" },
+      );
+      await waitTurn(1);
+
+      const q2 = await agyExec(
+        {
+          session_id: "agy-queue-sess",
+          prompt: "Step 2",
+          delivery: "queue",
+          background: true,
+        },
+        { sessionID: "oc-queue", id: "q-2" },
+      );
+      expect(q2.metadata?.sessionDelivery).toBe("queue");
+      expect(q2.metadata?.queued).toBe(true);
+      expect(turnCounter).toBe(1); // Step 2 has NOT started while Step 1 is running!
+
+      finishTurn1();
+      await waitTurn(2);
+      expect(maxConcurrentProcs).toBe(1);
+      // Turn 1 recorded passively (`resume: false`) without waking OpenCode early
+      expect(syntheticNotices.length).toBe(1);
+      expect(syntheticNotices[0]?.resume).toBe(false);
+      expect(String(syntheticNotices[0]?.text)).toContain("Step 1 done.");
+
+      finishTurn2();
+      await finalSynthetic;
+      expect(syntheticNotices.length).toBe(2);
+      expect(syntheticNotices[1]?.resume).toBe(true);
+      expect(String(syntheticNotices[1]?.text)).toContain("Step 2 done.");
+
+      // Now enqueue two more turns (q-3 running + q-4 queued) and cancel the whole session via TUI `session:<id>`
+      const agyJobExec = toolsMap.get("agy_job")!;
+      await agyExec(
+        { session_id: "agy-queue-sess", prompt: "Step 3", background: true },
+        { sessionID: "oc-queue", id: "q-3" },
+      );
+      await waitTurn(3);
+      await agyExec(
+        {
+          session_id: "agy-queue-sess",
+          prompt: "Step 4",
+          delivery: "queue",
+          background: true,
+        },
+        { sessionID: "oc-queue", id: "q-4" },
+      );
+
+      requestRunControl("oc-queue", "session:agy-queue-sess", "cancel", traceDir);
+
+      const waitAfterCancel = await agyJobExec(
+        { action: "wait", job_id: "agy-queue-sess", timeout_ms: 2_000 },
+        { sessionID: "oc-queue" },
+      );
+      expect(waitAfterCancel.metadata?.status).toBe("cancelled");
+
+      const listAfter = await agyJobExec(
+        { action: "list" },
+        { sessionID: "oc-queue" },
+      );
+      expect(listAfter.content).toContain("q-3 [cancelled");
+      expect(listAfter.content).toContain("q-4 [cancelled");
+
+      await dispose();
+    } finally {
+      rmSync(traceDir, { recursive: true, force: true });
+    }
   });
 });

@@ -82,6 +82,7 @@ export function buildAgyCommandPrompt(
 export interface AgyToolInput {
   readonly prompt: string;
   readonly session_id?: string;
+  readonly delivery?: "steer" | "queue";
   readonly cwd?: string;
   readonly model?: string;
   readonly timeout_ms?: number;
@@ -233,7 +234,7 @@ function isSettledToolStatus(status: string | undefined): boolean {
   );
 }
 
-type CancelSource = "opencode" | "job_tool" | "tui";
+type CancelSource = "opencode" | "job_tool" | "tui" | "steer";
 
 interface AgyJobRecord {
   readonly id: string;
@@ -244,6 +245,8 @@ interface AgyJobRecord {
   readonly startedAt: number;
   agySessionId?: string;
   background: boolean;
+  queued?: boolean;
+  cancelSource?: CancelSource;
   status: "running" | "completed" | "error" | "cancelled";
   completedAt?: number;
   result?: OpenCodeToolResult;
@@ -500,6 +503,7 @@ function formatDetachedLaunchResult(
   job: AgyJobRecord,
   reason: "input" | "wait_ms" | "tui",
   modelWarning?: string,
+  sessionContention?: "steer" | "queue",
 ): OpenCodeToolResult {
   const snap = job.snapshot();
   const reasonLine =
@@ -507,7 +511,11 @@ function formatDetachedLaunchResult(
       ? "`agy` exceeded `wait_ms` and moved to the background."
       : reason === "tui"
         ? "`agy` was moved to the background from `/agy-trace`."
-        : "Started `agy` in the background.";
+        : sessionContention === "steer"
+          ? "Steering active `agy` session in the background (interrupting in-flight turn and resuming with new prompt)."
+          : sessionContention === "queue"
+            ? "Queued follow-up `agy` turn in the background behind the active turn on this session."
+            : "Started `agy` in the background.";
 
   const lines: string[] = [];
   if (modelWarning) {
@@ -518,7 +526,7 @@ function formatDetachedLaunchResult(
     `- job_id: ${job.id}`,
     ...(job.agySessionId ? [`- agy_session_id: ${job.agySessionId}`] : []),
     ...(job.model ? [`- model: ${job.model}`] : []),
-    `- status: running`,
+    `- status: ${snap.queued ? "queued" : "running"}`,
     ...(snap.toolCallCount > 0
       ? [`- progress: ${snap.toolCallCount} ${snap.toolCallCount === 1 ? "step" : "steps"} (${snap.currentActivity ?? "working"})`]
       : []),
@@ -535,6 +543,8 @@ function formatDetachedLaunchResult(
       background: true,
       detachedReason: reason,
       status: "running",
+      ...(snap.queued ? { queued: true } : {}),
+      ...(sessionContention ? { sessionDelivery: sessionContention } : {}),
       jobId: job.id,
       ...(job.agySessionId ? { agySessionId: job.agySessionId } : {}),
       startedAt: job.startedAt,
@@ -637,14 +647,50 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
       // Mirrors live per-session run state to disk so the TUI plugin sees steps
       // both for background runs and when OpenCode Code Mode (`execute`)
       // replaces `toolCtx.progress` with a no-op.
+      interface SessionQueueSlot {
+        readonly runId: string;
+        readonly cancel: (source: CancelSource) => void;
+        readonly releasePromise: Promise<void>;
+      }
+
       const sessionTraces = new Map<string, Map<string, AgyTraceRun>>();
       const jobsBySession = new Map<string, Map<string, AgyJobRecord>>();
       const activeRuns = new Map<string, AgyJobRecord>();
+      const activeByAgySession = new Map<string, SessionQueueSlot[]>();
       const usedRunIds = new Set<string>();
       const lastControlMtime = new Map<string, number>();
       let runSeq = 0;
       let lastHeartbeatAt = 0;
       let controlTimer: ReturnType<typeof setInterval> | undefined;
+
+      const registerSessionSlot = (
+        agySessionId: string,
+        slot: SessionQueueSlot,
+      ) => {
+        let slots = activeByAgySession.get(agySessionId);
+        if (!slots) {
+          slots = [];
+          activeByAgySession.set(agySessionId, slots);
+        }
+        if (!slots.some((s) => s.runId === slot.runId)) {
+          slots.push(slot);
+        }
+      };
+
+      const unregisterSessionSlot = (
+        agySessionId: string,
+        runId: string,
+      ): boolean => {
+        const slots = activeByAgySession.get(agySessionId);
+        if (!slots) return false;
+        const next = slots.filter((s) => s.runId !== runId);
+        if (next.length === 0) {
+          activeByAgySession.delete(agySessionId);
+          return false;
+        }
+        activeByAgySession.set(agySessionId, next);
+        return true;
+      };
 
       const recordTrace = (sessionID: string, run: AgyTraceRun) => {
         if (!traceDir || !sessionID) return;
@@ -703,12 +749,29 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
               lastControlMtime.set(sid, mtime);
               const requests = takeSessionControlRequests(sid, traceDir);
               for (const req of requests) {
-                const target = activeRuns.get(req.runId);
-                if (!target || target.openCodeSessionId !== sid) continue;
-                if (req.action === "cancel") {
-                  target.cancel("tui");
-                } else if (req.action === "background") {
-                  target.moveToBackground("tui");
+                const targets: AgyJobRecord[] = [];
+                if (req.runId.startsWith("session:")) {
+                  const targetAgySid = req.runId.slice("session:".length);
+                  for (const active of activeRuns.values()) {
+                    if (
+                      active.openCodeSessionId === sid &&
+                      active.agySessionId === targetAgySid
+                    ) {
+                      targets.push(active);
+                    }
+                  }
+                } else {
+                  const single = activeRuns.get(req.runId);
+                  if (single && single.openCodeSessionId === sid) {
+                    targets.push(single);
+                  }
+                }
+                for (const target of targets) {
+                  if (req.action === "cancel") {
+                    target.cancel("tui");
+                  } else if (req.action === "background") {
+                    target.moveToBackground("tui");
+                  }
                 }
               }
             }
@@ -739,8 +802,17 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
       const notifyBackgroundCompletion = async (
         job: AgyJobRecord,
         cancelSource?: CancelSource,
+        hasMoreTurnsForSession = false,
       ) => {
         if (!job.background || job.resultDelivered || !job.openCodeSessionId) {
+          return;
+        }
+
+        // Superseded turns interrupted by a newer `steer` call on the same
+        // `session_id` must not emit a premature wakeup — the newer turn owns
+        // the session's completion notification.
+        if (cancelSource === "steer") {
+          job.resultDelivered = true;
           return;
         }
 
@@ -764,7 +836,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
         // accurate context on the next turn without forcing an unwanted wakeup.
         if (cancelSource === "tui") {
           job.resultDelivered = true;
-          if (ctx.session?.synthetic) {
+          if (!hasMoreTurnsForSession && ctx.session?.synthetic) {
             const text = [
               `[Background \`agy\` job cancelled by user]`,
               `- job_id: ${job.id}`,
@@ -801,7 +873,10 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
               sessionID: job.openCodeSessionId,
               text: header,
               delivery: "queue",
-              resume: true,
+              // When another queued turn (`delivery: "queue"`) is still pending
+              // on this same `agySessionId`, append this turn's output passively
+              // (`resume: false`) and only wake OpenCode when the final turn settles.
+              resume: !hasMoreTurnsForSession,
             });
           } catch {
             job.resultDelivered = false;
@@ -809,7 +884,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
           return;
         }
 
-        if (ctx.session?.prompt) {
+        if (!hasMoreTurnsForSession && ctx.session?.prompt) {
           job.resultDelivered = true;
           try {
             await ctx.session.prompt({
@@ -835,7 +910,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
             "- Explicitly state whether the task is read-only analysis or allowed to edit files/run commands.",
             "- Leading `/` is an `agy` command, not plain text: `agy acp` parses any prompt starting with `/` (even after leading whitespace) as one of its own slash commands (`/goal`, `/compact`). Use `/goal <brief>` intentionally for multi-step checklists; do not start prompts with OpenCode-only role commands (e.g. `/worker`, `/architect`, `/reviewer`, `/review`) that `agy` does not know — describe the role/task in words instead.",
             "- Nothing `agy` produces is verified: ask `agy` to wait for any subagents and report changed files/verification in its final reply, then inspect diffs and run tests yourself.",
-            "- Sessions are explicit: omit `session_id` to start a fresh `agy` session; pass `session_id` (from a prior result's `[agy_session_id: ...]` or `metadata.agySessionId`) to continue that specific session. Multiple `agy` calls can run concurrently.",
+            "- Sessions are explicit: omit `session_id` to start a fresh `agy` session; pass `session_id` (from a prior result's `[agy_session_id: ...]` or `metadata.agySessionId`) to continue that specific session. Multiple `agy` calls on different sessions can run concurrently; if `session_id` already has an active turn, `delivery` defaults to `\"steer\"` (cancelling the in-flight turn cleanly before resuming with your new prompt), or pass `delivery: \"queue\"` to wait for the active turn on `session_id` to finish first.",
             "- Foreground vs. background & reactive wakeups: `opencode-agy-acp` automatically holds the ACP session open across `agy`'s own background commands (>10s) and reactive wakeup turns until `agy` finishes. Pass `background: true` to detach immediately (or `wait_ms` to auto-background after a threshold); OpenCode is woken automatically when the job finishes. Never busy-poll `agy_job`, and never send duplicate \"continue\" prompts into an active session that only emitted an interim status line (e.g. \"running make check…\") — wait for the wakeup report.",
           ].join("\n"),
           input: {
@@ -850,6 +925,12 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                 type: "string",
                 description:
                   "Optional `agy` ACP session ID to continue (e.g., from a prior result's `[agy_session_id: ...]` or `metadata.agySessionId`). Omit to always start a fresh `agy` session.",
+              },
+              delivery: {
+                type: "string",
+                enum: ["steer", "queue"],
+                description:
+                  "Optional behavior when `session_id` already has an active turn running. Defaults to `\"steer\"` (interrupts the in-flight turn via ACP `session/cancel` and resumes `session_id` with this prompt). Pass `\"queue\"` to wait until the active turn on `session_id` finishes before sending this prompt.",
               },
               cwd: {
                 type: "string",
@@ -892,6 +973,20 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
               );
             }
 
+            if (
+              input.delivery !== undefined &&
+              input.delivery !== "steer" &&
+              input.delivery !== "queue"
+            ) {
+              return formatAgyErrorResult(
+                new Error(
+                  'AGY_INVALID_ARGUMENT: `delivery` must be "steer" or "queue" when specified.',
+                ),
+              );
+            }
+            const delivery: "steer" | "queue" =
+              input.delivery === "queue" ? "queue" : "steer";
+
             const cwd =
               typeof input.cwd === "string" && input.cwd.trim() !== ""
                 ? input.cwd.trim()
@@ -931,18 +1026,28 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
             let agySessionId = requestedSessionId;
             let isBackground = Boolean(input.background);
             let cancelSource: CancelSource | undefined;
+            let jobFinished = false;
             const jobAbortController = new AbortController();
+
+            let resolveReleaseSlot!: () => void;
+            const releasePromise = new Promise<void>((resolve) => {
+              resolveReleaseSlot = resolve;
+            });
+
+            const cancelJob = (source: CancelSource) => {
+              if (jobFinished) return;
+              if (!cancelSource) cancelSource = source;
+              jobAbortController.abort();
+            };
 
             const onForegroundSignalAbort = () => {
               if (isBackground) return;
-              cancelSource = "opencode";
-              jobAbortController.abort();
+              cancelJob("opencode");
             };
 
             if (!isBackground && toolCtx.signal) {
               if (toolCtx.signal.aborted) {
-                cancelSource = "opencode";
-                jobAbortController.abort();
+                cancelJob("opencode");
               } else {
                 toolCtx.signal.addEventListener("abort", onForegroundSignalAbort, {
                   once: true,
@@ -957,7 +1062,31 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
               );
             };
 
+            const priorSlots = requestedSessionId
+              ? [...(activeByAgySession.get(requestedSessionId) ?? [])]
+              : [];
+            const hadSessionContention = priorSlots.length > 0;
+            let isWaitingForSessionSlot = hadSessionContention;
+
+            if (requestedSessionId) {
+              if (hadSessionContention && delivery === "steer") {
+                for (const prev of priorSlots) {
+                  prev.cancel("steer");
+                }
+              }
+              registerSessionSlot(requestedSessionId, {
+                runId,
+                cancel: cancelJob,
+                releasePromise,
+              });
+            }
+
             const currentActivity = (): string => {
+              if (isWaitingForSessionSlot) {
+                return delivery === "steer"
+                  ? "Steering active session…"
+                  : "Queued behind active turn…";
+              }
               const calls = Array.from(acc.toolCalls.values());
               for (let i = calls.length - 1; i >= 0; i--) {
                 const call = calls[i];
@@ -986,10 +1115,18 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
               extra: { completedAt?: number; errorMessage?: string } = {},
             ): AgyTraceRun => {
               const calls = Array.from(acc.toolCalls.values());
+              const isQueued =
+                status === "running" &&
+                isWaitingForSessionSlot &&
+                delivery === "queue";
               return {
                 id: runId,
                 status,
                 ...(isBackground ? { background: true } : {}),
+                ...(isQueued ? { queued: true } : {}),
+                ...(status === "cancelled" && cancelSource
+                  ? { cancelSource }
+                  : {}),
                 prompt,
                 ...(agySessionId ? { agySessionId } : {}),
                 ...(requestedModel ? { model: requestedModel } : {}),
@@ -1023,6 +1160,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
               await toolCtx
                 .progress({
                   status: "running",
+                  ...(run.queued ? { queued: true } : {}),
                   ...(agySessionId ? { agySessionId } : {}),
                   startedAt,
                   ...(requestedModel ? { model: requestedModel } : {}),
@@ -1046,7 +1184,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
             recordTrace(toolCtx.sessionID, buildTraceRun("running"));
 
             let modelWarning: string | undefined;
-            try {
+            const startupSession = async (): Promise<string> => {
               if (jobAbortController.signal.aborted) {
                 throw new Error(
                   `AGY_ACP_CANCELLED: prompt aborted by OpenCode${agySessionId ? ` (session_id=${agySessionId})` : ""}`,
@@ -1055,10 +1193,11 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
 
               await client.ensureStarted();
 
+              let sid: string;
               if (requestedSessionId) {
                 try {
                   await client.loadSession(requestedSessionId, cwd);
-                  agySessionId = requestedSessionId;
+                  sid = requestedSessionId;
                 } catch (err) {
                   const detail =
                     err instanceof Error ? err.message : String(err);
@@ -1067,43 +1206,84 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                   );
                 }
               } else {
-                agySessionId = await client.newSession(cwd);
+                sid = await client.newSession(cwd);
+                registerSessionSlot(sid, {
+                  runId,
+                  cancel: cancelJob,
+                  releasePromise,
+                });
+              }
+              agySessionId = sid;
+
+              if (jobAbortController.signal.aborted) {
+                throw new Error(
+                  `AGY_ACP_CANCELLED: prompt aborted by OpenCode (session_id=${sid})`,
+                );
               }
 
               if (requestedModel) {
                 try {
-                  await client.setModel(agySessionId, requestedModel);
+                  await client.setModel(sid, requestedModel);
                 } catch (err) {
                   modelWarning =
                     err instanceof Error ? err.message : String(err);
                 }
               }
-            } catch (startupError) {
-              detachForegroundSignal();
-              const msg =
-                startupError instanceof Error
-                  ? startupError.message
-                  : String(startupError);
-              recordTrace(
-                toolCtx.sessionID,
-                buildTraceRun(
-                  msg.startsWith("AGY_ACP_CANCELLED:") ? "cancelled" : "error",
-                  {
-                    completedAt: Date.now(),
-                    errorMessage: msg,
-                  },
-                ),
-              );
-              await client.close().catch(() => {});
-              if (msg.startsWith("AGY_ACP_CANCELLED:")) {
-                throw startupError;
+              return sid;
+            };
+
+            if (!hadSessionContention) {
+              try {
+                await startupSession();
+              } catch (startupError) {
+                jobFinished = true;
+                detachForegroundSignal();
+                const msg =
+                  startupError instanceof Error
+                    ? startupError.message
+                    : String(startupError);
+                const isStartupCancelled =
+                  msg.startsWith("AGY_ACP_CANCELLED:") ||
+                  cancelSource !== undefined;
+                const completedAt = Date.now();
+                recordTrace(
+                  toolCtx.sessionID,
+                  buildTraceRun(isStartupCancelled ? "cancelled" : "error", {
+                    completedAt,
+                    errorMessage: isStartupCancelled ? undefined : msg,
+                  }),
+                );
+                await client.close().catch(() => {});
+                if (agySessionId) {
+                  unregisterSessionSlot(agySessionId, runId);
+                }
+                resolveReleaseSlot();
+                if (isStartupCancelled) {
+                  if (cancelSource === "opencode" && !isBackground) {
+                    throw startupError;
+                  }
+                  return {
+                    content: `AGY_CANCELLED: \`agy\` job "${runId}" was cancelled (${cancelSource ?? "aborted"}).\n\n[agy_job_id: ${runId}]${agySessionId ? `\n[agy_session_id: ${agySessionId}]` : ""}`,
+                    metadata: {
+                      cancelled: true,
+                      cancelSource: cancelSource ?? "aborted",
+                      jobId: runId,
+                      ...(isBackground ? { background: true } : {}),
+                      ...(agySessionId ? { agySessionId } : {}),
+                      startedAt,
+                      completedAt,
+                      toolCallCount: 0,
+                      toolCalls: [],
+                    },
+                  };
+                }
+                return formatAgyErrorResult(startupError, {
+                  agySessionId,
+                  timeoutMs,
+                  maxTimeoutMs: MAX_TIMEOUT_MS,
+                  stderrTail: client.stderrTail,
+                });
               }
-              return formatAgyErrorResult(startupError, {
-                agySessionId,
-                timeoutMs,
-                maxTimeoutMs: MAX_TIMEOUT_MS,
-                stderrTail: client.stderrTail,
-              });
             }
 
             let resolveSettled!: () => void;
@@ -1129,6 +1309,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
               startedAt,
               agySessionId,
               background: isBackground,
+              queued: isWaitingForSessionSlot && delivery === "queue",
               status: "running",
               resultDelivered: false,
               snapshot: () =>
@@ -1147,16 +1328,11 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                 }
                 return true;
               },
-              cancel: (source) => {
-                if (jobRecord.status !== "running") return;
-                if (!cancelSource) cancelSource = source;
-                jobAbortController.abort();
-              },
+              cancel: cancelJob,
               settled,
               waiters: new Set(),
             };
 
-            const sessionIdForTurn = agySessionId!;
             activeRuns.set(runId, jobRecord);
             getSessionJobMap(toolCtx.sessionID).set(runId, jobRecord);
             ensureControlLoop();
@@ -1165,41 +1341,80 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
               | ((updateKind: string) => void)
               | undefined;
 
-            client.setTurnHandlers({
-              onUpdate: async (params) => {
-                const updateSessionId =
-                  typeof params.sessionId === "string"
-                    ? params.sessionId
-                    : undefined;
-                if (updateSessionId && updateSessionId !== sessionIdForTurn) {
+            const attachClientHandlers = (sessionIdForTurn: string) => {
+              client.setTurnHandlers({
+                onUpdate: async (params) => {
+                  const updateSessionId =
+                    typeof params.sessionId === "string"
+                      ? params.sessionId
+                      : undefined;
+                  if (updateSessionId && updateSessionId !== sessionIdForTurn) {
+                    return;
+                  }
+                  const updateObj = asRecord(params.update);
+                  const updateKind =
+                    typeof updateObj?.sessionUpdate === "string"
+                      ? updateObj.sessionUpdate
+                      : typeof updateObj?.type === "string"
+                        ? updateObj.type
+                        : "";
+                  const structural = applySessionUpdate(acc, params);
+                  postPromptUpdateListener?.(updateKind);
+                  await emitProgress(structural);
+                },
+                onPermissionRequest: async (params) => {
+                  return await handleAcpPermissionRequest(params, {
+                    sessionID: toolCtx.sessionID,
+                    agent: toolCtx.agent,
+                    // Once detached into the background, omit the completed tool
+                    // part reference so OpenCode prompts at the session level.
+                    messageID: isBackground ? undefined : toolCtx.messageID,
+                    toolCallID: isBackground ? undefined : toolCtx.id,
+                    signal: jobAbortController.signal,
+                    assertPermission: (req) => ctx.permission.assert(req),
+                  });
+                },
+              });
+            };
+
+            if (!hadSessionContention) {
+              attachClientHandlers(agySessionId!);
+              await emitProgress(true);
+            }
+
+            const waitForPriorSessionSlots = async (): Promise<void> => {
+              if (priorSlots.length === 0) return;
+              await new Promise<void>((resolve, reject) => {
+                let done = false;
+                const onAbort = () => {
+                  if (done) return;
+                  done = true;
+                  reject(
+                    new Error(
+                      `AGY_ACP_CANCELLED: prompt aborted while waiting for session "${agySessionId ?? ""}"`,
+                    ),
+                  );
+                };
+                if (jobAbortController.signal.aborted) {
+                  onAbort();
                   return;
                 }
-                const updateObj = asRecord(params.update);
-                const updateKind =
-                  typeof updateObj?.sessionUpdate === "string"
-                    ? updateObj.sessionUpdate
-                    : typeof updateObj?.type === "string"
-                      ? updateObj.type
-                      : "";
-                const structural = applySessionUpdate(acc, params);
-                postPromptUpdateListener?.(updateKind);
-                await emitProgress(structural);
-              },
-              onPermissionRequest: async (params) => {
-                return await handleAcpPermissionRequest(params, {
-                  sessionID: toolCtx.sessionID,
-                  agent: toolCtx.agent,
-                  // Once detached into the background, omit the completed tool
-                  // part reference so OpenCode prompts at the session level.
-                  messageID: isBackground ? undefined : toolCtx.messageID,
-                  toolCallID: isBackground ? undefined : toolCtx.id,
-                  signal: jobAbortController.signal,
-                  assertPermission: (req) => ctx.permission.assert(req),
+                jobAbortController.signal.addEventListener("abort", onAbort, {
+                  once: true,
                 });
-              },
-            });
-
-            await emitProgress(true);
+                void Promise.allSettled(
+                  priorSlots.map((s) => s.releasePromise),
+                ).then(() => {
+                  if (done) return;
+                  done = true;
+                  jobAbortController.signal.removeEventListener(
+                    "abort",
+                    onAbort,
+                  );
+                  resolve();
+                });
+              });
+            };
 
             // When `agy` backgrounds a long `run_command` (>10s), `schedule`, or
             // `run_workflow`, `agy acp` resolves the initial `session/prompt` RPC
@@ -1209,6 +1424,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
             // same ACP connection. Hold the session open until all non-daemon
             // background tools and reactive wakeup steps settle.
             const waitForPostPromptWakeups = async (
+              sessionIdForTurn: string,
               deadlineAt: number,
             ): Promise<void> => {
               if ((acc.pendingBgTools?.size ?? 0) === 0) return;
@@ -1346,8 +1562,22 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
             };
 
             const runPromptTurn = async (): Promise<void> => {
-              const deadlineAt = startedAt + timeoutMs;
               try {
+                if (hadSessionContention) {
+                  await waitForPriorSessionSlots();
+                  isWaitingForSessionSlot = false;
+                  jobRecord.queued = false;
+                  await startupSession();
+                  attachClientHandlers(agySessionId!);
+                  await emitProgress(true);
+                }
+
+                const sessionIdForTurn = agySessionId!;
+                jobRecord.agySessionId = sessionIdForTurn;
+
+                const turnExecStartedAt = Date.now();
+                const deadlineAt = turnExecStartedAt + timeoutMs;
+
                 const res = await client.prompt(sessionIdForTurn, prompt, {
                   signal: jobAbortController.signal,
                   timeoutMs,
@@ -1357,7 +1587,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                   (acc.pendingBgTools?.size ?? 0) > 0 &&
                   !jobAbortController.signal.aborted
                 ) {
-                  await waitForPostPromptWakeups(deadlineAt);
+                  await waitForPostPromptWakeups(sessionIdForTurn, deadlineAt);
                 }
 
                 const toolCalls = Array.from(acc.toolCalls.values());
@@ -1404,9 +1634,11 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                 const isCancelled =
                   msg.startsWith("AGY_ACP_CANCELLED:") ||
                   cancelSource !== undefined;
+                const effectiveSid = agySessionId;
 
                 if (isCancelled) {
                   jobRecord.status = "cancelled";
+                  jobRecord.cancelSource = cancelSource;
                   jobRecord.completedAt = completedAt;
                   if (cancelSource === "opencode" && !isBackground) {
                     jobRecord.rethrowError = error;
@@ -1415,13 +1647,13 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                     ? `\n\nPartial output before cancellation:\n${truncateTail(acc.text.trim(), 8_000)}`
                     : "";
                   jobRecord.result = {
-                    content: `AGY_CANCELLED: \`agy\` job "${runId}" was cancelled (${cancelSource ?? "aborted"}).${partial}\n\n[agy_job_id: ${runId}]\n[agy_session_id: ${sessionIdForTurn}]`,
+                    content: `AGY_CANCELLED: \`agy\` job "${runId}" was cancelled (${cancelSource ?? "aborted"}).${partial}\n\n[agy_job_id: ${runId}]${effectiveSid ? `\n[agy_session_id: ${effectiveSid}]` : ""}`,
                     metadata: {
                       cancelled: true,
                       cancelSource: cancelSource ?? "aborted",
                       jobId: runId,
                       ...(isBackground ? { background: true } : {}),
-                      agySessionId: sessionIdForTurn,
+                      ...(effectiveSid ? { agySessionId: effectiveSid } : {}),
                       startedAt,
                       completedAt,
                       toolCallCount: acc.toolCalls.size,
@@ -1436,7 +1668,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                   jobRecord.status = "error";
                   jobRecord.completedAt = completedAt;
                   const errRes = formatAgyErrorResult(error, {
-                    agySessionId: sessionIdForTurn,
+                    agySessionId: effectiveSid,
                     timeoutMs,
                     maxTimeoutMs: MAX_TIMEOUT_MS,
                     partialOutput: acc.text.trim()
@@ -1464,6 +1696,9 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                   );
                 }
               } finally {
+                jobFinished = true;
+                isWaitingForSessionSlot = false;
+                jobRecord.queued = false;
                 detachForegroundSignal();
                 client.setTurnHandlers({});
                 await client.close().catch(() => {});
@@ -1474,7 +1709,16 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                   controlTimer = undefined;
                 }
 
-                await notifyBackgroundCompletion(jobRecord, cancelSource);
+                const hasMoreTurnsForSession = agySessionId
+                  ? unregisterSessionSlot(agySessionId, runId)
+                  : false;
+                resolveReleaseSlot();
+
+                await notifyBackgroundCompletion(
+                  jobRecord,
+                  cancelSource,
+                  hasMoreTurnsForSession,
+                );
                 resolveSettled();
                 for (const wake of jobRecord.waiters) {
                   wake();
@@ -1491,6 +1735,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                 jobRecord,
                 "input",
                 modelWarning,
+                hadSessionContention ? delivery : undefined,
               );
             }
 
@@ -1515,6 +1760,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                   jobRecord,
                   raceOutcome.reason,
                   modelWarning,
+                  hadSessionContention ? delivery : undefined,
                 );
               }
 
@@ -1607,6 +1853,12 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                 ...ordered.map((j) => {
                   const snap = j.snapshot();
                   const mode = j.background ? "bg" : "fg";
+                  const statusLabel =
+                    j.status === "cancelled" && j.cancelSource === "steer"
+                      ? "steered"
+                      : snap.queued
+                        ? "queued"
+                        : j.status;
                   const dur = formatElapsedSeconds(j.startedAt, j.completedAt);
                   const sid = j.agySessionId ? ` · session=${j.agySessionId}` : "";
                   const steps =
@@ -1617,7 +1869,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                     j.status === "running" && snap.currentActivity
                       ? ` · ${snap.currentActivity}`
                       : "";
-                  return `- ${j.id} [${j.status} · ${mode} · ${dur}${steps}${activity}${sid}] — ${truncateOneLine(j.prompt, 100)}`;
+                  return `- ${j.id} [${statusLabel} · ${mode} · ${dur}${steps}${activity}${sid}] — ${truncateOneLine(j.prompt, 100)}`;
                 }),
               ];
 
@@ -1644,8 +1896,14 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
             }
 
             if (action === "status") {
+              const byAgySession = requestedJobId
+                ? sessionJobs.filter((j) => j.agySessionId === requestedJobId)
+                : [];
               const target = requestedJobId
-                ? getSessionJobMap(toolCtx.sessionID).get(requestedJobId)
+                ? (getSessionJobMap(toolCtx.sessionID).get(requestedJobId) ??
+                  byAgySession.find((j) => j.status === "running" && !j.queued) ??
+                  byAgySession.find((j) => j.status === "running") ??
+                  byAgySession[byAgySession.length - 1])
                 : sessionJobs.length === 1
                   ? sessionJobs[0]
                   : undefined;
@@ -1678,7 +1936,10 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                       const single = getSessionJobMap(toolCtx.sessionID).get(
                         requestedJobId,
                       );
-                      return single ? [single] : [];
+                      if (single) return [single];
+                      return sessionJobs.filter(
+                        (j) => j.agySessionId === requestedJobId,
+                      );
                     })();
 
               if (targets.length === 0) {
@@ -1741,21 +2002,38 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
 
             // action === "wait"
             let candidates: AgyJobRecord[] = [];
+            let explicitSingleJob = false;
             if (requestedJobId) {
-              const found = getSessionJobMap(toolCtx.sessionID).get(
+              const exact = getSessionJobMap(toolCtx.sessionID).get(
                 requestedJobId,
               );
-              if (!found) {
-                return formatAgyErrorResult(
-                  new Error(
-                    `AGY_INVALID_ARGUMENT: Unknown agy job_id "${requestedJobId}" in this session.`,
-                  ),
+              if (exact) {
+                explicitSingleJob = true;
+                if (exact.status !== "running") {
+                  return formatJobStatusResult(exact);
+                }
+                candidates = [exact];
+              } else {
+                const bySession = sessionJobs.filter(
+                  (j) => j.agySessionId === requestedJobId,
                 );
+                if (bySession.length === 0) {
+                  return formatAgyErrorResult(
+                    new Error(
+                      `AGY_INVALID_ARGUMENT: Unknown agy job_id "${requestedJobId}" in this session.`,
+                    ),
+                  );
+                }
+                const runningSessionJobs = bySession.filter(
+                  (j) => j.status === "running",
+                );
+                if (runningSessionJobs.length === 0) {
+                  return formatJobStatusResult(
+                    bySession[bySession.length - 1]!,
+                  );
+                }
+                candidates = runningSessionJobs;
               }
-              if (found.status !== "running") {
-                return formatJobStatusResult(found);
-              }
-              candidates = [found];
             } else {
               const uncollected = sessionJobs.find(
                 (j) => j.background && j.status !== "running" && !j.resultDelivered,
@@ -1786,16 +2064,37 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                 | { kind: "timeout" }
                 | { kind: "aborted" }
               >((resolve) => {
-                for (const candidate of candidates) {
-                  if (candidate.status !== "running") {
-                    resolve({ kind: "settled", job: candidate });
-                    return;
-                  }
-                  const onWake = () => {
+                const watchedIds = new Set<string>();
+                const watchCandidate = (candidate: AgyJobRecord) => {
+                  if (watchedIds.has(candidate.id)) return;
+                  watchedIds.add(candidate.id);
+                  const checkOrResolve = () => {
+                    if (!explicitSingleJob && candidate.agySessionId) {
+                      const currentAll = Array.from(
+                        getSessionJobMap(toolCtx.sessionID).values(),
+                      );
+                      const followups = currentAll.filter(
+                        (j) =>
+                          j.agySessionId === candidate.agySessionId &&
+                          j.status === "running",
+                      );
+                      if (followups.length > 0) {
+                        for (const next of followups) watchCandidate(next);
+                        return;
+                      }
+                    }
                     resolve({ kind: "settled", job: candidate });
                   };
-                  candidate.waiters.add(onWake);
-                  cleanups.push(() => candidate.waiters.delete(onWake));
+                  if (candidate.status !== "running") {
+                    checkOrResolve();
+                    return;
+                  }
+                  candidate.waiters.add(checkOrResolve);
+                  cleanups.push(() => candidate.waiters.delete(checkOrResolve));
+                };
+
+                for (const candidate of candidates) {
+                  watchCandidate(candidate);
                 }
 
                 waitTimer = setTimeout(() => {

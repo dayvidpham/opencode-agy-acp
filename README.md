@@ -53,7 +53,8 @@ When the `agy-trace` panel is focused (or in fullscreen):
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `prompt` | `string` (required) | Task or question to send to `agy`. A leading `/` (after any whitespace) is parsed as an `agy` slash command (`/goal`, `/compact`) — use `/goal <brief>` intentionally for multi-step checklists, and avoid OpenCode-only slash commands like `/worker` or `/review`. |
-| `session_id` | `string` | Explicitly continue a specific `agy` ACP session ID via `session/load`. Omit to always start a fresh `agy` session. |
+| `session_id` | `string` | Explicitly continue a specific `agy` ACP session ID via `session/load`. Omit to always start a fresh `agy` session. Multiple prompts sharing a `session_id` consolidate into a single chronological trajectory in `/agy-trace`. |
+| `delivery` | `"steer" \| "queue"` | Behavior when `session_id` already has a turn running: `"steer"` (default) cancels the in-flight turn via ACP `session/cancel` and resumes `session_id` with the new prompt; `"queue"` waits for the active turn on `session_id` to finish first. |
 | `cwd` | `string` | Working directory for the `agy` session (defaults to the current workspace). |
 | `model` | `string` | Optional model ID to select via ACP `session/set_model` (e.g. `gemini-4-hydrogen-medium`, `gemini-4-neon-medium`, `gemini-4-carbon-medium`, or `claude-sonnet-5-5-medium` / `claude-opus-5-5-medium`). |
 | `timeout_ms` | `number` | Turn timeout in ms (default `900000` = 15 min; min `1000`, max `14400000`). |
