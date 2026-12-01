@@ -258,7 +258,7 @@ export class AcpClient {
       protocolVersion: 1,
       clientInfo: {
         name: "opencode-agy-acp",
-        version: "0.2.1",
+        version: "0.2.2",
       },
       clientCapabilities: {},
     });

@@ -1008,10 +1008,12 @@ describe("opencode-agy-acp plugin", () => {
     expect(prompted[0]?.sessionID).toBe("oc-cmd-1");
     expect(String(prompted[0]?.text)).toContain("Review src/acp.ts");
     expect(String(prompted[0]?.text)).toContain("gemini-4");
+    expect(String(prompted[0]?.text)).toContain("gemini-4-carbon-{low|medium|high}");
     expect(String(prompted[0]?.text)).toContain("/goal");
     expect(String(prompted[0]?.text)).toContain("/worker");
     expect(String(prompted[0]?.text)).not.toContain("never a leading");
     expect(String(prompted[0]?.text)).not.toContain("flash-3.8");
+    expect(String(prompted[0]?.text)).not.toContain("argon");
     expect(prompted[0]?.delivery).toBe("steer");
 
     const skill = skills.get("opencode-agy-acp");
@@ -1019,10 +1021,12 @@ describe("opencode-agy-acp plugin", () => {
     expect(skill?.name).toBe("opencode-agy-acp");
     expect(String(skill?.content)).not.toContain("---\nname:");
     expect(String(skill?.content)).toContain("gemini-4-{neon|hydrogen}-{low|medium|high|xhigh}");
+    expect(String(skill?.content)).toContain("gemini-4-carbon-{low|medium|high}");
     expect(String(skill?.content)).toContain("A leading `/` is an `agy` command, not plain text");
     expect(String(skill?.content)).toContain("Do not nudge interim status replies");
     expect(String(skill?.content)).not.toContain("natively keeps `session/prompt` open");
     expect(String(skill?.content)).not.toContain("flash-3.8");
+    expect(String(skill?.content)).not.toContain("argon");
 
     await dispose();
     expect(disposedCount).toBe(3);

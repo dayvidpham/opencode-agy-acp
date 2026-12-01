@@ -859,7 +859,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
               model: {
                 type: "string",
                 description:
-                  "Optional model ID to select via ACP `session/set_model` before prompting. Only use `gemini-4` and `claude-5-5` models, preferring Gemini 4 by default: `gemini-4-{neon|hydrogen}-{low|medium|high|xhigh}` (hydrogen = fast everyday workhorse, neon = Opus-class flagship that beats Opus 5.5 on most benchmarks) and `gemini-4-argon-{low|medium|high}` (Fable-class frontier reasoning); secondary cross-model options: `claude-{opus|sonnet}-5-5-{low|medium|high}`.",
+                  "Optional model ID to select via ACP `session/set_model` before prompting. Only use `gemini-4` and `claude-5-5` models, preferring Gemini 4 by default: `gemini-4-{neon|hydrogen}-{low|medium|high|xhigh}` (hydrogen = fast everyday workhorse, neon = Opus-class flagship that beats Opus 5.5 on most benchmarks) and `gemini-4-carbon-{low|medium|high}` (Fable-class frontier reasoning); secondary cross-model options: `claude-{opus|sonnet}-5-5-{low|medium|high}`.",
               },
               timeout_ms: {
                 type: "number",

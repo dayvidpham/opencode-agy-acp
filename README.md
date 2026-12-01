@@ -55,7 +55,7 @@ When the `agy-trace` panel is focused (or in fullscreen):
 | `prompt` | `string` (required) | Task or question to send to `agy`. A leading `/` (after any whitespace) is parsed as an `agy` slash command (`/goal`, `/compact`) — use `/goal <brief>` intentionally for multi-step checklists, and avoid OpenCode-only slash commands like `/worker` or `/review`. |
 | `session_id` | `string` | Explicitly continue a specific `agy` ACP session ID via `session/load`. Omit to always start a fresh `agy` session. |
 | `cwd` | `string` | Working directory for the `agy` session (defaults to the current workspace). |
-| `model` | `string` | Optional model ID to select via ACP `session/set_model` (e.g. `gemini-4-hydrogen-medium`, `gemini-4-neon-medium`, `gemini-4-argon-medium`, or `claude-sonnet-5-5-medium` / `claude-opus-5-5-medium`). |
+| `model` | `string` | Optional model ID to select via ACP `session/set_model` (e.g. `gemini-4-hydrogen-medium`, `gemini-4-neon-medium`, `gemini-4-carbon-medium`, or `claude-sonnet-5-5-medium` / `claude-opus-5-5-medium`). |
 | `timeout_ms` | `number` | Turn timeout in ms (default `900000` = 15 min; min `1000`, max `14400000`). |
 | `background` | `boolean` | Set `true` to detach immediately after ACP session initialization (`session/new` / `session/load`), returning `job_id` + `agy_session_id` right away and waking the OpenCode session automatically via `ctx.session.synthetic` when `agy` finishes. |
 | `wait_ms` | `number` | Optional foreground wait threshold in ms: waits up to `wait_ms` for synchronous completion and auto-backgrounds the call if still running. |
