@@ -13,11 +13,12 @@ import {
   type OpenCodePermissionAssertInput,
 } from "./permissions.ts";
 import {
+  consumeSessionControlRequests,
   defaultTraceDir,
   getSessionControlMtime,
   groupAndSortRuns,
+  matchesControlTarget,
   readSessionTraces,
-  takeSessionControlRequests,
   writeSessionTraces,
   type AgyTraceRun,
 } from "./trace.ts";
@@ -28,6 +29,7 @@ const MAX_TIMEOUT_MS = 4 * 60 * 60 * 1000; // 4 hours
 const MAX_OUTPUT_CHARS = 120_000;
 const CONTROL_POLL_INTERVAL_MS = 200;
 const HEARTBEAT_INTERVAL_MS = 2_500;
+const STALE_TRACE_HEAL_MS = 15_000;
 const MAX_STORED_JOBS_PER_SESSION = 100;
 
 const SKILL_ID = "opencode-agy-acp";
@@ -632,6 +634,7 @@ export interface CreatePluginOptions {
   readonly env?: Record<string, string | undefined>;
   readonly traceDir?: string | false;
   readonly postPromptSettleMs?: number;
+  readonly closeGraceMs?: number;
 }
 
 export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
@@ -692,18 +695,45 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
         return true;
       };
 
-      const recordTrace = (sessionID: string, run: AgyTraceRun) => {
-        if (!traceDir || !sessionID) return;
+      const getOrLoadSessionTraces = (
+        sessionID: string,
+      ): Map<string, AgyTraceRun> => {
         let runs = sessionTraces.get(sessionID);
         if (!runs) {
+          const now = Date.now();
           runs = new Map(
-            readSessionTraces(sessionID, traceDir).map((existing) => [
-              existing.id,
-              existing,
-            ]),
+            readSessionTraces(sessionID, traceDir).map((existing) => {
+              const isRunning =
+                existing.status === "running" ||
+                existing.status === "streaming";
+              if (
+                isRunning &&
+                !activeRuns.has(existing.id) &&
+                now - existing.updatedAt > STALE_TRACE_HEAL_MS
+              ) {
+                return [
+                  existing.id,
+                  {
+                    ...existing,
+                    status: "error" as const,
+                    completedAt: existing.completedAt ?? existing.updatedAt,
+                    errorMessage:
+                      existing.errorMessage ??
+                      "Interrupted (OpenCode restarted or worker exited before completion).",
+                  },
+                ] as const;
+              }
+              return [existing.id, existing] as const;
+            }),
           );
           sessionTraces.set(sessionID, runs);
         }
+        return runs;
+      };
+
+      const recordTrace = (sessionID: string, run: AgyTraceRun) => {
+        if (!traceDir || !sessionID) return;
+        const runs = getOrLoadSessionTraces(sessionID);
         runs.set(run.id, run);
         writeSessionTraces(sessionID, Array.from(runs.values()), traceDir);
       };
@@ -746,26 +776,57 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
           for (const sid of activeSessions) {
             const mtime = getSessionControlMtime(sid, traceDir);
             if (mtime > 0 && mtime !== lastControlMtime.get(sid)) {
-              lastControlMtime.set(sid, mtime);
-              const requests = takeSessionControlRequests(sid, traceDir);
-              for (const req of requests) {
-                const targets: AgyJobRecord[] = [];
-                if (req.runId.startsWith("session:")) {
-                  const targetAgySid = req.runId.slice("session:".length);
-                  for (const active of activeRuns.values()) {
-                    if (
-                      active.openCodeSessionId === sid &&
-                      active.agySessionId === targetAgySid
-                    ) {
-                      targets.push(active);
-                    }
-                  }
-                } else {
-                  const single = activeRuns.get(req.runId);
-                  if (single && single.openCodeSessionId === sid) {
-                    targets.push(single);
+              const now = Date.now();
+              const findOwnedTargets = (targetId: string): AgyJobRecord[] => {
+                const found: AgyJobRecord[] = [];
+                for (const active of activeRuns.values()) {
+                  if (
+                    active.openCodeSessionId === sid &&
+                    matchesControlTarget(active, targetId)
+                  ) {
+                    found.push(active);
                   }
                 }
+                return found;
+              };
+
+              const tracesMap = getOrLoadSessionTraces(sid);
+              const findOrphanTraceTargets = (
+                targetId: string,
+              ): AgyTraceRun[] => {
+                const orphans: AgyTraceRun[] = [];
+                for (const existing of tracesMap.values()) {
+                  const isRunning =
+                    existing.status === "running" ||
+                    existing.status === "streaming";
+                  if (
+                    isRunning &&
+                    !activeRuns.has(existing.id) &&
+                    now - existing.updatedAt > 5_000 &&
+                    matchesControlTarget(existing, targetId)
+                  ) {
+                    orphans.push(existing);
+                  }
+                }
+                return orphans;
+              };
+
+              // Only claim requests owned by this plugin instance (or dead
+              // orphans with no heartbeat >5s) so a hot-reloaded plugin instance
+              // never steals control requests meant for an older live instance.
+              const { claimed, remainingMtime } = consumeSessionControlRequests(
+                sid,
+                (req) =>
+                  findOwnedTargets(req.runId).length > 0 ||
+                  (req.action === "cancel" &&
+                    findOrphanTraceTargets(req.runId).length > 0),
+                traceDir,
+              );
+              lastControlMtime.set(sid, remainingMtime);
+
+              let orphanTracesUpdated = false;
+              for (const req of claimed) {
+                const targets = findOwnedTargets(req.runId);
                 for (const target of targets) {
                   if (req.action === "cancel") {
                     target.cancel("tui");
@@ -773,6 +834,25 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
                     target.moveToBackground("tui");
                   }
                 }
+                if (req.action === "cancel") {
+                  for (const orphan of findOrphanTraceTargets(req.runId)) {
+                    tracesMap.set(orphan.id, {
+                      ...orphan,
+                      status: "cancelled",
+                      cancelSource: "tui",
+                      completedAt: orphan.completedAt ?? orphan.updatedAt ?? now,
+                      updatedAt: now,
+                    });
+                    orphanTracesUpdated = true;
+                  }
+                }
+              }
+              if (orphanTracesUpdated) {
+                writeSessionTraces(
+                  sid,
+                  Array.from(tracesMap.values()),
+                  traceDir,
+                );
               }
             }
           }
@@ -1010,6 +1090,7 @@ export function createAgyAcpPlugin(pluginOptions: CreatePluginOptions = {}) {
               cwd,
               spawn: pluginOptions.spawn,
               env: pluginOptions.env,
+              closeGraceMs: pluginOptions.closeGraceMs,
             });
 
             const acc: TurnAccumulator = {

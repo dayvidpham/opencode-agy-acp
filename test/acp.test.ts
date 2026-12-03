@@ -25,6 +25,7 @@ import {
 } from "../src/errors.ts";
 import type { OpenCodePermissionAssertInput } from "../src/permissions.ts";
 import {
+  cancelUnclaimedTraceRuns,
   collapseConsecutiveSteps,
   computeTurnsDurationMs,
   consolidateRunsBySession,
@@ -32,7 +33,9 @@ import {
   mergeTraceAndMessageRuns,
   readSessionTraces,
   requestRunControl,
+  requestRunControls,
   trimSessionTraces,
+  writeSessionTraces,
   type AgyTraceRun,
 } from "../src/trace.ts";
 
@@ -2383,6 +2386,264 @@ describe("errors and markdown helpers", () => {
       expect(listAfter.content).toContain("q-4 [cancelled");
 
       await dispose();
+    } finally {
+      rmSync(traceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ages out zombie running traces even when sessionIdle is false, cleans up orphaned trace cancels, and preserves control requests across hot-reloaded plugin instances", async () => {
+    const traceDir = mkdtempSync(path.join(tmpdir(), "agy-zombie-test-"));
+    try {
+      // 1. Even when `sessionIdle` is false (another run is active), a dead trace
+      //    entry with no heartbeat (`now - updatedAt > staleZombieMs`) must age out
+      //    to `error` with `completedAt` frozen at `updatedAt` instead of ticking forever.
+      const deadTrace: AgyTraceRun = {
+        id: "dead-bg-1",
+        status: "running",
+        background: true,
+        prompt: "Old run from before restart",
+        agySessionId: "dead-sess-1",
+        startedAt: 1_000,
+        updatedAt: 5_000,
+        toolCallCount: 8,
+        toolCalls: [],
+        plan: [],
+        charsReceived: 0,
+      };
+      const liveTrace: AgyTraceRun = {
+        id: "live-bg-2",
+        status: "running",
+        background: true,
+        prompt: "Active run right now",
+        agySessionId: "live-sess-2",
+        startedAt: 95_000,
+        updatedAt: 99_500,
+        toolCallCount: 3,
+        toolCalls: [],
+        plan: [],
+        charsReceived: 0,
+      };
+
+      const mergedBusy = mergeTraceAndMessageRuns(
+        [deadTrace, liveTrace],
+        [],
+        {
+          sessionIdle: false,
+          now: 100_000,
+          staleZombieMs: 15_000,
+          fromTraceRun: (r, effectiveStatus) => ({
+            ...r,
+            status: effectiveStatus,
+          }),
+        },
+      );
+      const consolidated = consolidateRunsBySession(mergedBusy);
+      const deadSession = consolidated.find((c) => c.agySessionId === "dead-sess-1")!;
+      const liveSession = consolidated.find((c) => c.agySessionId === "live-sess-2")!;
+      expect(deadSession.status).toBe("error");
+      expect(deadSession.completedAt).toBe(5_000);
+      expect(computeTurnsDurationMs(deadSession.turns, 100_000)).toBe(4_000);
+      expect(liveSession.status).toBe("running");
+
+      // 2. Fallback orphan cancel marks unclaimed trace runs cancelled on disk
+      //    when no server polling loop is active (`activeRuns.size === 0`).
+      const oldNow = Date.now() - 10_000;
+      writeSessionTraces(
+        "oc-orphan",
+        [
+          {
+            ...deadTrace,
+            startedAt: oldNow - 5_000,
+            updatedAt: oldNow,
+          },
+        ],
+        traceDir,
+      );
+      requestRunControls(
+        "oc-orphan",
+        ["session:dead-sess-1", "dead-bg-1"],
+        "cancel",
+        traceDir,
+      );
+      expect(
+        cancelUnclaimedTraceRuns(
+          "oc-orphan",
+          ["session:dead-sess-1", "dead-bg-1"],
+          3_500,
+          traceDir,
+        ),
+      ).toBe(true);
+      const afterOrphanCancel = readSessionTraces("oc-orphan", traceDir);
+      expect(afterOrphanCancel[0]?.status).toBe("cancelled");
+      expect(afterOrphanCancel[0]?.cancelSource).toBe("tui");
+
+      // 3. Two concurrent plugin instances sharing `traceDir` (simulating hot-reload):
+      //    Instance #2 must NOT swallow a cancel request meant for Instance #1's live job,
+      //    and wedged subprocesses ignoring SIGTERM still escalate to SIGKILL cleanly.
+      let killSignals1: Array<number | NodeJS.Signals | undefined> = [];
+      const makeSpawner = (sessionId: string, ignoreSigterm = false): AcpSpawner => {
+        return () => {
+          let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
+          let stderrCtrl!: ReadableStreamDefaultController<Uint8Array>;
+          let resolveExit!: (code: number) => void;
+          let exitCode: number | null = null;
+          let pendingId: unknown = 0;
+          const enc = new TextEncoder();
+
+          const stdout = new ReadableStream<Uint8Array>({
+            start(c) {
+              stdoutCtrl = c;
+            },
+          });
+          const stderr = new ReadableStream<Uint8Array>({
+            start(c) {
+              stderrCtrl = c;
+            },
+          });
+          const exited = new Promise<number>((r) => {
+            resolveExit = r;
+          });
+          const send = (msg: Record<string, unknown>) => {
+            try {
+              stdoutCtrl.enqueue(enc.encode(JSON.stringify(msg) + "\n"));
+            } catch {}
+          };
+          const doExit = (code = 0) => {
+            if (exitCode !== null) return;
+            exitCode = code;
+            try {
+              stdoutCtrl.close();
+            } catch {}
+            try {
+              stderrCtrl.close();
+            } catch {}
+            resolveExit(code);
+          };
+
+          let buf = "";
+          return {
+            stdin: {
+              write(chunk) {
+                buf +=
+                  typeof chunk === "string"
+                    ? chunk
+                    : new TextDecoder().decode(chunk);
+                let nl = buf.indexOf("\n");
+                while (nl !== -1) {
+                  const line = buf.slice(0, nl).trim();
+                  buf = buf.slice(nl + 1);
+                  if (line) {
+                    const msg = JSON.parse(line) as Record<string, unknown>;
+                    if (msg.method === "initialize") {
+                      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+                    } else if (msg.method === "session/new") {
+                      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId } });
+                    } else if (msg.method === "session/prompt") {
+                      pendingId = msg.id;
+                    } else if (msg.method === "session/cancel") {
+                      send({
+                        jsonrpc: "2.0",
+                        id: pendingId,
+                        result: { stopReason: "cancelled" },
+                      });
+                    }
+                  }
+                  nl = buf.indexOf("\n");
+                }
+                return typeof chunk === "string" ? chunk.length : chunk.byteLength;
+              },
+              end() {
+                if (!ignoreSigterm) doExit(0);
+              },
+            },
+            stdout,
+            stderr,
+            exited,
+            get exitCode() {
+              return exitCode;
+            },
+            kill(sig) {
+              if (ignoreSigterm) {
+                killSignals1.push(sig);
+                if (sig === "SIGKILL") doExit(137);
+                return;
+              }
+              doExit(0);
+            },
+          };
+        };
+      };
+
+      const makeCtx = () => {
+        const tools = new Map<
+          string,
+          (input: unknown, ctx: OpenCodeToolContextLike) => Promise<OpenCodeToolResult>
+        >();
+        const ctx: OpenCodePluginContextLike = {
+          location: { directory: "/tmp/workspace" },
+          permission: { assert: async () => {} },
+          tool: {
+            transform: async (fn) => {
+              fn({
+                add: (t) => tools.set(t.name, t.execute),
+              });
+              return { dispose: async () => {} };
+            },
+          },
+        };
+        return { ctx, tools };
+      };
+
+      const inst1 = makeCtx();
+      const inst2 = makeCtx();
+      const p1 = createAgyAcpPlugin({
+        spawn: makeSpawner("hot-sess-1", true),
+        traceDir,
+        closeGraceMs: 40,
+      });
+      const p2 = createAgyAcpPlugin({
+        spawn: makeSpawner("hot-sess-2", false),
+        traceDir,
+        closeGraceMs: 40,
+      });
+
+      const d1 = await p1.setup(inst1.ctx);
+      const d2 = await p2.setup(inst2.ctx);
+
+      await inst1.tools.get("agy")!(
+        { prompt: "Old instance bg job", background: true },
+        { sessionID: "oc-hot", id: "job-inst-1" },
+      );
+      await inst2.tools.get("agy")!(
+        { prompt: "New instance bg job", background: true },
+        { sessionID: "oc-hot", id: "job-inst-2" },
+      );
+
+      // Cancel Instance #1's job via TUI control file while Instance #2 is also polling `oc-hot`!
+      requestRunControls(
+        "oc-hot",
+        ["session:hot-sess-1", "job-inst-1"],
+        "cancel",
+        traceDir,
+      );
+
+      const waited1 = await inst1.tools.get("agy_job")!(
+        { action: "wait", job_id: "job-inst-1", timeout_ms: 2_000 },
+        { sessionID: "oc-hot" },
+      );
+      expect(waited1.metadata?.status).toBe("cancelled");
+      // Verify SIGTERM -> SIGKILL escalation worked even though subprocess ignored SIGTERM!
+      expect(killSignals1).toContain("SIGTERM");
+      expect(killSignals1).toContain("SIGKILL");
+
+      // Cancel Instance #2's job cleanly to wrap up
+      await inst2.tools.get("agy_job")!(
+        { action: "cancel", job_id: "job-inst-2" },
+        { sessionID: "oc-hot" },
+      );
+
+      await d1();
+      await d2();
     } finally {
       rmSync(traceDir, { recursive: true, force: true });
     }

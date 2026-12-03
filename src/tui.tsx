@@ -18,6 +18,7 @@ import {
 } from "solid-js";
 import type { AgyPlanEntry, AgyToolCallSummary } from "./index.ts";
 import {
+  cancelUnclaimedTraceRuns,
   collapseConsecutiveSteps,
   computeTurnsDurationMs,
   consolidateRunsBySession,
@@ -25,7 +26,7 @@ import {
   groupAndSortRuns,
   mergeTraceAndMessageRuns,
   readSessionTraces,
-  requestRunControl,
+  requestRunControls,
   type AgyConsolidatedSession,
   type AgyTraceGroupKey,
   type AgyTraceRun,
@@ -220,16 +221,26 @@ function extractAgyRunsFromMessages(messages: readonly unknown[]): AgyTurnView[]
   return runs;
 }
 
+function isSessionStatusIdle(status: unknown): boolean {
+  if (status === "idle") return true;
+  if (typeof status === "object" && status !== null) {
+    return (status as { type?: unknown }).type === "idle";
+  }
+  return false;
+}
+
 function mergeAgyRuns(
   traceRuns: readonly AgyTraceRun[],
   messageRuns: readonly AgyTurnView[],
   sessionIdle: boolean,
+  nowMs: number,
 ): AgyRunView[] {
   // Active server runs refresh `updatedAt` via a 2.5s heartbeat even when the
   // parent OpenCode session is idle (e.g. detached background runs). Only age
   // out genuinely orphaned entries if the server crashed without `finally`.
   const mergedTurns = mergeTraceAndMessageRuns(traceRuns, messageRuns, {
     sessionIdle,
+    now: nowMs,
     staleZombieMs: STALE_ZOMBIE_MS,
     fromTraceRun: (run, effectiveStatus) => ({
       ...run,
@@ -242,18 +253,39 @@ function mergeAgyRuns(
 function useSessionAgyRuns(
   sessionID: Accessor<string>,
   messages: Accessor<readonly unknown[]>,
-  sessionStatus: Accessor<"idle" | "running">,
+  sessionStatus: Accessor<unknown>,
 ): Accessor<AgyRunView[]> {
   const [traceRuns, setTraceRuns] = createSignal<AgyTraceRun[]>([]);
+  const [clockNow, setClockNow] = createSignal(Date.now());
 
   createEffect(() => {
     const sid = sessionID();
     let lastMtime = -1;
+    let lastClockTick = Date.now();
     const refresh = () => {
       const mtime = getSessionTraceMtime(sid);
-      if (mtime === lastMtime) return;
-      lastMtime = mtime;
-      setTraceRuns(mtime > 0 ? readSessionTraces(sid) : []);
+      if (mtime !== lastMtime) {
+        lastMtime = mtime;
+        const loaded = mtime > 0 ? readSessionTraces(sid) : [];
+        setTraceRuns(loaded);
+        lastClockTick = Date.now();
+        setClockNow(lastClockTick);
+        return;
+      }
+      // Advance `clockNow` every ~2s only while an un-aged running trace entry
+      // exists so crashed runs age out cleanly even when `mtime` stops changing.
+      const now = Date.now();
+      if (now - lastClockTick >= 2_000) {
+        const hasLiveUnaged = traceRuns().some(
+          (r) =>
+            (r.status === "running" || r.status === "streaming") &&
+            now - r.updatedAt <= STALE_ZOMBIE_MS + 2_500,
+        );
+        if (hasLiveUnaged) {
+          lastClockTick = now;
+          setClockNow(now);
+        }
+      }
     };
     refresh();
     const timer = setInterval(refresh, 250);
@@ -264,7 +296,8 @@ function useSessionAgyRuns(
     mergeAgyRuns(
       traceRuns(),
       extractAgyRunsFromMessages(messages()),
-      sessionStatus() === "idle",
+      isSessionStatusIdle(sessionStatus()),
+      clockNow(),
     ),
   );
 }
@@ -486,16 +519,26 @@ export default Plugin.define({
 
         const cancelRun = (run: AgyRunView | undefined) => {
           if (!run || !isRunningStatus(run.status)) return;
+          const sid = input.sessionID;
+          const targetIds =
+            run.controlTargetIds.length > 0 ? run.controlTargetIds : [run.id];
           setPendingControl((prev) => ({ ...prev, [run.id]: "cancelling" }));
-          const targetId = run.controlTargetIds[0] ?? run.id;
-          requestRunControl(input.sessionID, targetId, "cancel");
+          requestRunControls(sid, targetIds, "cancel");
+          // If no active server loop claims the cancel request (e.g. an orphaned
+          // run after an OpenCode restart when `activeRuns.size === 0`), mark it
+          // cancelled directly in the trace file once one heartbeat window passes.
+          const fallbackTimer = setTimeout(() => {
+            cancelUnclaimedTraceRuns(sid, targetIds, 3_500);
+          }, 3_600);
+          fallbackTimer.unref?.();
         };
 
         const backgroundRun = (run: AgyRunView | undefined) => {
           if (!run || !isRunningStatus(run.status) || run.background) return;
+          const targetIds =
+            run.controlTargetIds.length > 0 ? run.controlTargetIds : [run.id];
           setPendingControl((prev) => ({ ...prev, [run.id]: "backgrounding" }));
-          const targetId = run.controlTargetIds[0] ?? run.id;
-          requestRunControl(input.sessionID, targetId, "background");
+          requestRunControls(input.sessionID, targetIds, "background");
         };
 
         const moveSelection = (delta: number) => {

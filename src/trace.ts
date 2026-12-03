@@ -192,13 +192,16 @@ export function getSessionControlMtime(
   }
 }
 
-export function requestRunControl(
+export function requestRunControls(
   sessionID: string,
-  runId: string,
+  runIds: readonly string[],
   action: AgyRunControlAction,
   dir: string = defaultTraceDir(),
 ): void {
-  if (!sessionID || !runId) return;
+  const uniqueIds = Array.from(
+    new Set(runIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (!sessionID || uniqueIds.length === 0) return;
   try {
     mkdirSync(dir, { recursive: true });
     const file = controlFilePath(sessionID, dir);
@@ -214,18 +217,20 @@ export function requestRunControl(
             typeof req.runId === "string" &&
             (req.action === "cancel" || req.action === "background") &&
             typeof req.requestedAt === "number" &&
-            now - req.requestedAt < 60_000,
+            now - req.requestedAt < 30_000,
         );
       }
     } catch {
       // No existing control file yet.
     }
-    existing.push({
-      id: `${process.pid}-${now}-${++tmpSeq}`,
-      runId,
-      action,
-      requestedAt: now,
-    });
+    for (const runId of uniqueIds) {
+      existing.push({
+        id: `${process.pid}-${now}-${++tmpSeq}`,
+        runId,
+        action,
+        requestedAt: now,
+      });
+    }
     const tmp = `${file}.${process.pid}.${++tmpSeq}.tmp`;
     writeFileSync(tmp, JSON.stringify({ version: 1, requests: existing }), "utf8");
     renameSync(tmp, file);
@@ -234,30 +239,45 @@ export function requestRunControl(
   }
 }
 
-export function takeSessionControlRequests(
+export function requestRunControl(
   sessionID: string,
+  runId: string,
+  action: AgyRunControlAction,
   dir: string = defaultTraceDir(),
-): AgyRunControlRequest[] {
-  if (!sessionID) return [];
+): void {
+  requestRunControls(sessionID, [runId], action, dir);
+}
+
+export function consumeSessionControlRequests(
+  sessionID: string,
+  shouldClaim: (req: AgyRunControlRequest) => boolean,
+  dir: string = defaultTraceDir(),
+): { readonly claimed: AgyRunControlRequest[]; readonly remainingMtime: number } {
+  if (!sessionID) return { claimed: [], remainingMtime: 0 };
   const file = controlFilePath(sessionID, dir);
   const claim = `${file}.${process.pid}.${++tmpSeq}.claim`;
   try {
     renameSync(file, claim);
   } catch {
-    return [];
+    return { claimed: [], remainingMtime: 0 };
   }
+
+  let valid: AgyRunControlRequest[] = [];
+  const now = Date.now();
   try {
     const raw = readFileSync(claim, "utf8");
     const parsed = JSON.parse(raw) as { requests?: unknown };
-    if (!Array.isArray(parsed?.requests)) return [];
-    return (parsed.requests as AgyRunControlRequest[]).filter(
-      (req) =>
-        req &&
-        typeof req.runId === "string" &&
-        (req.action === "cancel" || req.action === "background"),
-    );
+    if (Array.isArray(parsed?.requests)) {
+      valid = (parsed.requests as AgyRunControlRequest[]).filter(
+        (req) =>
+          req &&
+          typeof req.runId === "string" &&
+          (req.action === "cancel" || req.action === "background") &&
+          (typeof req.requestedAt !== "number" || now - req.requestedAt < 30_000),
+      );
+    }
   } catch {
-    return [];
+    valid = [];
   } finally {
     try {
       rmSync(claim, { force: true });
@@ -265,6 +285,107 @@ export function takeSessionControlRequests(
       // ignore
     }
   }
+
+  const claimed: AgyRunControlRequest[] = [];
+  const unclaimed: AgyRunControlRequest[] = [];
+  for (const req of valid) {
+    if (shouldClaim(req)) {
+      claimed.push(req);
+    } else {
+      unclaimed.push(req);
+    }
+  }
+
+  if (unclaimed.length > 0) {
+    try {
+      let concurrent: AgyRunControlRequest[] = [];
+      try {
+        const raw = readFileSync(file, "utf8");
+        const parsed = JSON.parse(raw) as { requests?: unknown };
+        if (Array.isArray(parsed?.requests)) {
+          concurrent = parsed.requests as AgyRunControlRequest[];
+        }
+      } catch {
+        // No new control file written concurrently.
+      }
+      const tmp = `${file}.${process.pid}.${++tmpSeq}.tmp`;
+      writeFileSync(
+        tmp,
+        JSON.stringify({ version: 1, requests: [...unclaimed, ...concurrent] }),
+        "utf8",
+      );
+      renameSync(tmp, file);
+    } catch {
+      // ignore
+    }
+    return {
+      claimed,
+      remainingMtime: getSessionControlMtime(sessionID, dir),
+    };
+  }
+
+  return { claimed, remainingMtime: getSessionControlMtime(sessionID, dir) };
+}
+
+export function takeSessionControlRequests(
+  sessionID: string,
+  dir: string = defaultTraceDir(),
+): AgyRunControlRequest[] {
+  return consumeSessionControlRequests(sessionID, () => true, dir).claimed;
+}
+
+export function matchesControlTarget(
+  run: { readonly id: string; readonly agySessionId?: string },
+  targetId: string,
+): boolean {
+  if (run.id === targetId) return true;
+  if (targetId.startsWith("session:")) {
+    const sid = targetId.slice("session:".length);
+    return Boolean(sid && run.agySessionId === sid);
+  }
+  return false;
+}
+
+/**
+ * Fallback cleanup for orphaned trace runs whose server worker exited (e.g.
+ * across an OpenCode restart) when no live heartbeat has updated them.
+ */
+export function cancelUnclaimedTraceRuns(
+  sessionID: string,
+  targetIds: readonly string[],
+  staleAfterMs: number = 3_500,
+  dir: string = defaultTraceDir(),
+): boolean {
+  if (!sessionID || targetIds.length === 0) return false;
+  const now = Date.now();
+  const runs = readSessionTraces(sessionID, dir);
+  if (runs.length === 0) return false;
+
+  let changed = false;
+  const updated = runs.map((run) => {
+    const isRunning = run.status === "running" || run.status === "streaming";
+    if (!isRunning) return run;
+    if (now - run.updatedAt < staleAfterMs) return run;
+    if (!targetIds.some((tid) => matchesControlTarget(run, tid))) return run;
+    changed = true;
+    return {
+      ...run,
+      status: "cancelled" as const,
+      cancelSource: "tui" as const,
+      completedAt: run.completedAt ?? run.updatedAt ?? now,
+      updatedAt: now,
+    };
+  });
+
+  if (changed) {
+    writeSessionTraces(sessionID, updated, dir);
+    consumeSessionControlRequests(
+      sessionID,
+      (req) => targetIds.includes(req.runId),
+      dir,
+    );
+  }
+  return changed;
 }
 
 export interface CollapsedTraceStep {
@@ -418,13 +539,27 @@ export function mergeTraceAndMessageRuns<T extends AgyMergeableRun>(
   const traceById = new Map<string, T>();
   const tracePrompts = new Set<string>();
 
+  const MAX_MESSAGE_RUN_AGE_MS = 4 * 60 * 60 * 1000;
+
   for (const run of traceRuns) {
     const isRunning = run.status === "running" || run.status === "streaming";
-    const effectiveStatus: AgyTraceStatus =
-      sessionIdle && isRunning && now - run.updatedAt > staleZombieMs
-        ? "error"
-        : run.status;
-    traceById.set(run.id, options.fromTraceRun(run, effectiveStatus));
+    // Every live server run (foreground or background) refreshes `updatedAt` via
+    // a 2.5s heartbeat regardless of whether the parent OpenCode session is idle
+    // or busy. Any running trace entry with no heartbeat past `staleZombieMs` is
+    // an orphaned run from a prior server process / crash.
+    const isStaleZombie = isRunning && now - run.updatedAt > staleZombieMs;
+    const effectiveStatus: AgyTraceStatus = isStaleZombie ? "error" : run.status;
+    const normalizedRun: AgyTraceRun = isStaleZombie
+      ? {
+          ...run,
+          status: "error",
+          completedAt: run.completedAt ?? run.updatedAt,
+          errorMessage:
+            run.errorMessage ??
+            "Interrupted (OpenCode restarted or worker exited before completion).",
+        }
+      : run;
+    traceById.set(run.id, options.fromTraceRun(normalizedRun, effectiveStatus));
     if (run.prompt) tracePrompts.add(run.prompt);
   }
 
@@ -446,7 +581,23 @@ export function mergeTraceAndMessageRuns<T extends AgyMergeableRun>(
     ) {
       continue;
     }
-    out.push(msgRun);
+    const msgIsRunning =
+      msgRun.status === "running" || msgRun.status === "streaming";
+    const msgIsStale =
+      msgIsRunning &&
+      (sessionIdle ||
+        (msgRun.startedAt !== undefined &&
+          now - msgRun.startedAt > MAX_MESSAGE_RUN_AGE_MS));
+    out.push(
+      msgIsStale
+        ? {
+            ...msgRun,
+            status: "error" as const,
+            completedAt:
+              msgRun.completedAt ?? msgRun.updatedAt ?? msgRun.startedAt,
+          }
+        : msgRun,
+    );
     emittedIds.add(msgRun.id);
   }
 

@@ -59,6 +59,7 @@ export interface AcpClientOptions {
   readonly cwd?: string;
   readonly env?: Record<string, string | undefined>;
   readonly spawn?: AcpSpawner;
+  readonly closeGraceMs?: number;
   readonly onUpdate?: (params: Record<string, unknown>) => void | Promise<void>;
   readonly onPermissionRequest?: (
     params: AcpRequestPermissionParams,
@@ -258,7 +259,7 @@ export class AcpClient {
       protocolVersion: 1,
       clientInfo: {
         name: "opencode-agy-acp",
-        version: "0.3.0",
+        version: "0.3.1",
       },
       clientCapabilities: {},
     });
@@ -310,7 +311,7 @@ export class AcpClient {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let abortGraceTimer: ReturnType<typeof setTimeout> | undefined;
     let rejectOnAbortGrace: ((err: Error) => void) | undefined;
-    const cancelGraceMs = Math.max(50, opts.cancelGraceMs ?? 5_000);
+    const cancelGraceMs = Math.max(50, opts.cancelGraceMs ?? 1_500);
 
     const onAbort = () => {
       void this.cancelSession(sessionId).catch(() => {});
@@ -322,6 +323,7 @@ export class AcpClient {
             ),
           );
         }, cancelGraceMs);
+        abortGraceTimer.unref?.();
       }
     };
 
@@ -445,6 +447,8 @@ export class AcpClient {
     this.stdoutReader = null;
     this.stderrReader = null;
 
+    const closeGraceMs = Math.max(20, this.options.closeGraceMs ?? 1_000);
+
     if (proc) {
       try {
         await proc.stdin.end?.();
@@ -460,12 +464,40 @@ export class AcpClient {
       }
     }
 
-    await Promise.allSettled([
-      stdoutReader?.cancel(),
-      stderrReader?.cancel(),
-      proc?.exited,
-      this.readLoops,
+    // Cancel stream readers immediately and give `proc` a bounded window to
+    // exit cleanly on SIGTERM before escalating to SIGKILL (prevents hanging
+    // forever if `agy acp` or a child `ssh` process ignores SIGTERM / holds fds).
+    let sigtermTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled([
+        stdoutReader?.cancel(),
+        stderrReader?.cancel(),
+        proc?.exited,
+      ]),
+      new Promise<void>((resolve) => {
+        sigtermTimer = setTimeout(resolve, closeGraceMs);
+        sigtermTimer.unref?.();
+      }),
     ]);
+    if (sigtermTimer !== undefined) clearTimeout(sigtermTimer);
+
+    if (proc && proc.exitCode === null) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+
+    let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled([proc?.exited, this.readLoops]),
+      new Promise<void>((resolve) => {
+        sigkillTimer = setTimeout(resolve, Math.min(500, closeGraceMs));
+        sigkillTimer.unref?.();
+      }),
+    ]);
+    if (sigkillTimer !== undefined) clearTimeout(sigkillTimer);
 
     try {
       stdoutReader?.releaseLock();
@@ -476,14 +508,6 @@ export class AcpClient {
       stderrReader?.releaseLock();
     } catch {
       // ignore if already released
-    }
-
-    if (proc && proc.exitCode === null) {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
     }
     this.readLoops = null;
   }
